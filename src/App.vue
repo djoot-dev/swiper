@@ -18,6 +18,7 @@ import {
   buildRankedDeck,
   emptyWeights,
   rebuildWeightsFromSwipes,
+  topTraits,
 } from './lib/recommender'
 import type {
   AppTab,
@@ -50,6 +51,9 @@ const showSwitcher = ref(false)
 const catalog = ref<MediaItem[]>([])
 const catalogMode = ref<'tmdb' | 'mock'>('mock')
 const loadingDeck = ref(false)
+const loadingMore = ref(false)
+const nextPage = ref(1)
+const hasMorePages = ref(true)
 
 const allSwipes = ref<SwipeRecord[]>([])
 const memberWeights = ref<TasteWeights[]>([])
@@ -105,12 +109,89 @@ const rankedDeck = computed(() =>
   })
 )
 
-async function loadCatalog() {
-  loadingDeck.value = true
+function getTasteHints() {
+  const genres = myWeights.value
+    ? topTraits(myWeights.value.genres, 3).map((t) => t.label)
+    : []
+  const positive = mySwipes.value.filter(
+    (s) => s.action === 'like' || s.action === 'watchlist'
+  )
+  const seedMovies = positive
+    .filter((s) => s.media_type === 'movie')
+    .slice(0, 8)
+    .map((s) => s.tmdb_id)
+  const seedTv = positive
+    .filter((s) => s.media_type === 'tv')
+    .slice(0, 8)
+    .map((s) => s.tmdb_id)
+  return { genres, seedMovies, seedTv }
+}
+
+function mergeCatalogItems(incoming: MediaItem[]): number {
+  const existingKeys = new Set(
+    catalog.value.map((i) => `${i.media_type}:${i.tmdb_id}`)
+  )
+  const fresh: MediaItem[] = []
+  for (const item of incoming) {
+    const key = `${item.media_type}:${item.tmdb_id}`
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key)
+      fresh.push(item)
+    }
+  }
+  if (fresh.length > 0) {
+    catalog.value = [...catalog.value, ...fresh]
+  }
+  return fresh.length
+}
+
+async function fetchNextCatalogPage(): Promise<boolean> {
+  if (loadingMore.value || !hasMorePages.value) return false
+  loadingMore.value = true
   try {
-    const res = await fetchMediaCatalog('both')
-    catalog.value = res.items
+    const pageToFetch = nextPage.value
+    const hints = getTasteHints()
+    const res = await fetchMediaCatalog('both', {
+      page: pageToFetch,
+      ...hints,
+    })
     catalogMode.value = res.mode
+    if (res.mode === 'mock') {
+      if (pageToFetch === 1) mergeCatalogItems(res.items)
+      hasMorePages.value = false
+      return false
+    }
+    nextPage.value = pageToFetch + 1
+    if (res.items.length === 0) {
+      hasMorePages.value = false
+      return false
+    }
+    mergeCatalogItems(res.items)
+    return true
+  } finally {
+    loadingMore.value = false
+  }
+}
+
+async function ensureDeckDepth(minCards = 12, maxPages = 4) {
+  let fetched = 0
+  while (
+    rankedDeck.value.length < minCards &&
+    hasMorePages.value &&
+    fetched < maxPages
+  ) {
+    const ok = await fetchNextCatalogPage()
+    if (!ok) break
+    fetched++
+  }
+}
+
+async function loadCatalog() {
+  loadingDeck.value = catalog.value.length === 0
+  try {
+    nextPage.value = 1
+    hasMorePages.value = true
+    await ensureDeckDepth(15, 3)
   } finally {
     loadingDeck.value = false
   }
@@ -332,6 +413,9 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
     },
     { onConflict: 'profile_id,user_id' }
   )
+
+  // Quietly prefetch more TMDB titles when running low
+  void ensureDeckDepth(12, 2)
 }
 
 async function handleUndo() {
@@ -460,8 +544,17 @@ function selectProfile(id: string) {
   showSwitcher.value = false
 }
 
-watch(activeProfileId, (id) => {
-  if (id) loadProfileData(id)
+watch(activeProfileId, async (id) => {
+  if (id) {
+    await loadProfileData(id)
+    void ensureDeckDepth(12, 3)
+  }
+})
+
+watch(mediaFilter, () => {
+  if (session.value) {
+    void ensureDeckDepth(10, 3)
+  }
 })
 
 onMounted(async () => {

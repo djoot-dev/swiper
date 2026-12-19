@@ -4,32 +4,46 @@ import { MOCK_CATALOG } from './mockCatalog'
 
 export interface CatalogResponse {
   mode: 'tmdb' | 'mock'
+  page: number
   items: MediaItem[]
+}
+
+export interface CatalogRequestOptions {
+  page?: number
+  genres?: string[]
+  seedMovies?: number[]
+  seedTv?: number[]
 }
 
 export async function fetchMediaCatalog(
   mediaType: MediaFilter,
-  page = 1
+  options: CatalogRequestOptions = {}
 ): Promise<CatalogResponse> {
+  const { page = 1, genres = [], seedMovies = [], seedTv = [] } = options
   try {
     const { data, error } = await supabase.functions.invoke('tmdb-proxy', {
-      body: { mediaType, page },
+      body: { mediaType, page, genres, seedMovies, seedTv },
     })
     if (!error && Array.isArray(data?.items) && data.items.length > 0) {
       return {
         mode: data.mode === 'tmdb' ? 'tmdb' : 'mock',
+        page: Number(data.page ?? page),
         items: data.items as MediaItem[],
       }
     }
   } catch {
-    // Gracefully fall back to curated local mock catalog until Edge Function is deployed
+    // Gracefully fall back to curated local mock catalog if Edge Function is unavailable
   }
 
   return {
     mode: 'mock',
-    items: MOCK_CATALOG.filter((item) =>
-      mediaType === 'both' ? true : item.media_type === mediaType
-    ),
+    page: 1,
+    items:
+      page === 1
+        ? MOCK_CATALOG.filter((item) =>
+            mediaType === 'both' ? true : item.media_type === mediaType
+          )
+        : [],
   }
 }
 
