@@ -41,7 +41,9 @@ function normalize(mediaType: "movie" | "tv", raw: Record<string, unknown>) {
     poster_path: raw.poster_path ? String(raw.poster_path) : null,
     backdrop_path: raw.backdrop_path ? String(raw.backdrop_path) : null,
     genres,
-    keywords: genres.map((g) => g.toLowerCase()),
+    keywords: [],
+    cast: [],
+    directors: [],
     release_year: Number.isFinite(year) ? year : 2024,
     runtime: null,
     vote_average: Number(Number(raw.vote_average ?? 0).toFixed(1)),
@@ -51,12 +53,7 @@ function normalize(mediaType: "movie" | "tv", raw: Record<string, unknown>) {
   };
 }
 
-async function tmdbGet(
-  path: string,
-  params: Record<string, string>,
-  readToken?: string,
-  apiKey?: string
-) {
+async function tmdbGetJson(path: string, params: Record<string, string>, readToken?: string, apiKey?: string) {
   const url = new URL(`https://api.themoviedb.org/3/${path}`);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   const headers: Record<string, string> = { Accept: "application/json" };
@@ -64,9 +61,63 @@ async function tmdbGet(
   else if (apiKey) url.searchParams.set("api_key", apiKey);
 
   const res = await fetch(url.toString(), { headers });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return (data.results ?? []) as Array<Record<string, unknown>>;
+  if (!res.ok) return null;
+  return await res.json();
+}
+
+async function tmdbList(path: string, params: Record<string, string>, readToken?: string, apiKey?: string) {
+  const data = await tmdbGetJson(path, params, readToken, apiKey);
+  return (data?.results ?? []) as Array<Record<string, unknown>>;
+}
+
+async function enrichOne(mediaType: "movie" | "tv", tmdbId: number, readToken?: string, apiKey?: string) {
+  const data = await tmdbGetJson(
+    `${mediaType}/${tmdbId}`,
+    { append_to_response: "keywords,credits" },
+    readToken,
+    apiKey
+  );
+  if (!data) return null;
+
+  const rawKeywords = mediaType === "movie"
+    ? ((data.keywords?.keywords ?? []) as Array<{ name?: string }>)
+    : ((data.keywords?.results ?? []) as Array<{ name?: string }>);
+
+  const keywords = rawKeywords
+    .map((k) => String(k.name ?? "").trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 12);
+
+  const cast = ((data.credits?.cast ?? []) as Array<{ name?: string }>)
+    .map((c) => String(c.name ?? "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const directors = mediaType === "movie"
+    ? ((data.credits?.crew ?? []) as Array<{ job?: string; name?: string }>)
+        .filter((c) => c.job === "Director" && c.name)
+        .map((c) => String(c.name).trim())
+        .slice(0, 2)
+    : ((data.created_by ?? []) as Array<{ name?: string }>)
+        .map((c) => String(c.name ?? "").trim())
+        .filter(Boolean)
+        .slice(0, 2);
+
+  const runtime = mediaType === "movie"
+    ? (typeof data.runtime === "number" && data.runtime > 0 ? data.runtime : null)
+    : (Array.isArray(data.episode_run_time) && typeof data.episode_run_time[0] === "number"
+        ? data.episode_run_time[0]
+        : null);
+
+  return {
+    media_type: mediaType,
+    tmdb_id: tmdbId,
+    keywords,
+    cast,
+    directors,
+    runtime,
+    original_language: String(data.original_language ?? "en"),
+  };
 }
 
 async function fetchPool(
@@ -80,44 +131,30 @@ async function fetchPool(
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const genreMap = mediaType === "movie" ? MOVIE_GENRE_TO_ID : TV_GENRE_TO_ID;
   const tasks: Array<Promise<Array<Record<string, unknown>>>> = [
-    tmdbGet(
-      endpoint,
-      {
-        sort_by: "popularity.desc",
-        include_adult: "false",
-        "vote_count.gte": "150",
-        page: String(page),
-      },
-      readToken,
-      apiKey
-    ),
+    tmdbList(endpoint, {
+      sort_by: "popularity.desc",
+      include_adult: "false",
+      "vote_count.gte": "150",
+      page: String(page),
+    }, readToken, apiKey),
   ];
 
-  // Personalized genre-filtered discover
   const mappedIds = [...new Set(genres.map((g) => genreMap[g]).filter(Boolean))].slice(0, 2);
   if (mappedIds.length > 0) {
     tasks.push(
-      tmdbGet(
-        endpoint,
-        {
-          sort_by: "vote_average.desc",
-          include_adult: "false",
-          "vote_count.gte": "250",
-          with_genres: mappedIds.join("|"),
-          page: String(page),
-        },
-        readToken,
-        apiKey
-      )
+      tmdbList(endpoint, {
+        sort_by: "vote_average.desc",
+        include_adult: "false",
+        "vote_count.gte": "250",
+        with_genres: mappedIds.join("|"),
+        page: String(page),
+      }, readToken, apiKey)
     );
   }
 
-  // Seed-based /recommendations for deeper personalization
   if (seedIds.length > 0) {
     const seedId = seedIds[(page - 1) % seedIds.length];
-    tasks.push(
-      tmdbGet(`${mediaType}/${seedId}/recommendations`, { page: "1" }, readToken, apiKey)
-    );
+    tasks.push(tmdbList(`${mediaType}/${seedId}/recommendations`, { page: "1" }, readToken, apiKey));
   }
 
   const results = await Promise.all(tasks);
@@ -138,35 +175,45 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   try {
     const body = await req.json().catch(() => ({}));
+    const readToken = Deno.env.get("TMDB_READ_TOKEN");
+    const apiKey = Deno.env.get("TMDB_API_KEY");
+    if (!readToken && !apiKey) {
+      return new Response(JSON.stringify({ mode: "mock", page: 1, items: [], enriched: [] }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (body.action === "enrich") {
+      const reqItems = Array.isArray(body.items)
+        ? (body.items as Array<{ media_type: "movie" | "tv"; tmdb_id: number }>).slice(0, 12)
+        : [];
+      const enriched = (await Promise.all(
+        reqItems.map((it) => enrichOne(it.media_type, Number(it.tmdb_id), readToken, apiKey))
+      )).filter(Boolean);
+      return new Response(JSON.stringify({ mode: "tmdb", enriched }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     const mediaType = (body.mediaType ?? "both") as "movie" | "tv" | "both";
     const page = Math.max(1, Number(body.page ?? 1));
     const genres = Array.isArray(body.genres) ? (body.genres as string[]) : [];
     const seedMovies = Array.isArray(body.seedMovies) ? (body.seedMovies as number[]) : [];
     const seedTv = Array.isArray(body.seedTv) ? (body.seedTv as number[]) : [];
-    const readToken = Deno.env.get("TMDB_READ_TOKEN");
-    const apiKey = Deno.env.get("TMDB_API_KEY");
-    if (!readToken && !apiKey) {
-      return new Response(JSON.stringify({ mode: "mock", page: 1, items: [] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
     const items = [];
     if (mediaType === "movie" || mediaType === "both") {
-      items.push(...(await fetchPool("movie", page, genres, seedMovies, readToken, apiKey)));
+      items.push(...await fetchPool("movie", page, genres, seedMovies, readToken, apiKey));
     }
     if (mediaType === "tv" || mediaType === "both") {
-      items.push(...(await fetchPool("tv", page, genres, seedTv, readToken, apiKey)));
+      items.push(...await fetchPool("tv", page, genres, seedTv, readToken, apiKey));
     }
     return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
-    return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : "Unknown error" }),
-      {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      }
-    );
+    return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "Unknown error" }), {
+      status: 500,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
   }
 });

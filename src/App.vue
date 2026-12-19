@@ -13,11 +13,12 @@ import {
   Layers,
 } from 'lucide-vue-next'
 import { supabase } from './lib/supabase'
-import { fetchMediaCatalog } from './lib/tmdb'
+import { fetchMediaCatalog, enrichMediaBatch } from './lib/tmdb'
 import {
   applySwipeToWeights,
   buildRankedDeck,
   emptyWeights,
+  normalizeWeights,
   rebuildWeightsFromSwipes,
   topTraits,
 } from './lib/recommender'
@@ -175,6 +176,46 @@ async function fetchNextCatalogPage(): Promise<boolean> {
   }
 }
 
+const enrichingKeys = new Set<string>()
+
+async function enrichUpcomingCandidates(maxItems = 12) {
+  if (catalogMode.value !== 'tmdb') return
+  const targets = rankedDeck.value
+    .filter((item) => {
+      if (item.source !== 'tmdb' || item.enriched) return false
+      const key = `${item.media_type}:${item.tmdb_id}`
+      return !enrichingKeys.has(key)
+    })
+    .slice(0, maxItems)
+
+  if (targets.length === 0) return
+  for (const t of targets) {
+    enrichingKeys.add(`${t.media_type}:${t.tmdb_id}`)
+  }
+
+  const enriched = await enrichMediaBatch(
+    targets.map((t) => ({ media_type: t.media_type, tmdb_id: t.tmdb_id }))
+  )
+  if (enriched.length === 0) return
+
+  const byKey = new Map(
+    enriched.map((e) => [`${e.media_type}:${e.tmdb_id}`, e])
+  )
+  catalog.value = catalog.value.map((item) => {
+    const patch = byKey.get(`${item.media_type}:${item.tmdb_id}`)
+    if (!patch) return item
+    return {
+      ...item,
+      keywords: patch.keywords.length > 0 ? patch.keywords : item.keywords,
+      cast: patch.cast,
+      directors: patch.directors,
+      runtime: patch.runtime ?? item.runtime,
+      original_language: patch.original_language || item.original_language,
+      enriched: true,
+    }
+  })
+}
+
 async function ensureDeckDepth(minCards = 12, maxPages = 4) {
   let fetched = 0
   while (
@@ -186,6 +227,7 @@ async function ensureDeckDepth(minCards = 12, maxPages = 4) {
     if (!ok) break
     fetched++
   }
+  void enrichUpcomingCandidates(12)
 }
 
 async function loadCatalog() {
@@ -300,7 +342,9 @@ async function loadProfileData(profileId: string) {
 
   members.value = (membersRes.data ?? []) as ProfileMember[]
   allSwipes.value = (swipesRes.data ?? []) as SwipeRecord[]
-  memberWeights.value = (weightsRes.data ?? []) as TasteWeights[]
+  memberWeights.value = (weightsRes.data ?? []).map((w) =>
+    normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
+  )
 
   subscribeRealtime(profileId)
 }
@@ -411,12 +455,14 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
       genres: nextWeights.genres,
       keywords: nextWeights.keywords,
       decades: nextWeights.decades,
+      people: nextWeights.people,
+      languages: nextWeights.languages,
       updated_at: now,
     },
     { onConflict: 'profile_id,user_id' }
   )
 
-  // Quietly prefetch more TMDB titles when running low
+  // Quietly prefetch & enrich upcoming TMDB titles
   void ensureDeckDepth(12, 2)
 }
 
@@ -463,6 +509,8 @@ async function handleUndo() {
       genres: rebuilt.genres,
       keywords: rebuilt.keywords,
       decades: rebuilt.decades,
+      people: rebuilt.people,
+      languages: rebuilt.languages,
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'profile_id,user_id' }
@@ -503,6 +551,8 @@ async function handleRemoveSwipe(swipe: SwipeRecord) {
       genres: rebuilt.genres,
       keywords: rebuilt.keywords,
       decades: rebuilt.decades,
+      people: rebuilt.people,
+      languages: rebuilt.languages,
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'profile_id,user_id' }

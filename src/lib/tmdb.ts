@@ -1,4 +1,4 @@
-import type { MediaFilter, MediaItem } from '../types'
+import type { MediaFilter, MediaItem, MediaType } from '../types'
 import { supabase } from './supabase'
 import { MOCK_CATALOG } from './mockCatalog'
 
@@ -13,6 +13,16 @@ export interface CatalogRequestOptions {
   genres?: string[]
   seedMovies?: number[]
   seedTv?: number[]
+}
+
+export interface EnrichedMetadata {
+  media_type: MediaType
+  tmdb_id: number
+  keywords: string[]
+  cast: string[]
+  directors: string[]
+  runtime: number | null
+  original_language: string
 }
 
 export async function fetchMediaCatalog(
@@ -45,6 +55,23 @@ export async function fetchMediaCatalog(
           )
         : [],
   }
+}
+
+export async function enrichMediaBatch(
+  items: Array<{ media_type: MediaType; tmdb_id: number }>
+): Promise<EnrichedMetadata[]> {
+  if (items.length === 0) return []
+  try {
+    const { data, error } = await supabase.functions.invoke('tmdb-proxy', {
+      body: { action: 'enrich', items: items.slice(0, 12) },
+    })
+    if (!error && Array.isArray(data?.enriched)) {
+      return data.enriched as EnrichedMetadata[]
+    }
+  } catch {
+    // Non-fatal: cards still render and score cleanly without enrichment
+  }
+  return []
 }
 
 export function posterUrl(path: string | null): string | null {

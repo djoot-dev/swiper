@@ -48,6 +48,10 @@ const topKeywords = computed(() =>
   props.activeWeights ? topTraits(props.activeWeights.keywords, 8) : []
 )
 
+const topPeople = computed(() =>
+  props.activeWeights ? topTraits(props.activeWeights.people, 6) : []
+)
+
 const activeProfile = computed(() =>
   props.profiles.find((p) => p.id === props.activeProfileId)
 )
@@ -148,6 +152,21 @@ async function copyCode(code: string) {
         <Sparkles class="h-3.5 w-3.5 text-rose-400" />
         Swipe a few titles in this profile to unlock your top genres &amp; vibes.
       </p>
+
+      <div v-if="topPeople.length > 0" class="mt-4">
+        <p class="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+          Favorite Directors &amp; Cast
+        </p>
+        <div class="flex flex-wrap gap-1.5">
+          <span
+            v-for="p in topPeople"
+            :key="p.label"
+            class="rounded-full border border-violet-400/20 bg-violet-500/10 px-2.5 py-0.5 text-[11px] text-violet-200"
+          >
+            {{ p.label }}
+          </span>
+        </div>
+      </div>
 
       <div v-if="topKeywords.length > 0" class="mt-4 flex flex-wrap gap-1.5">
         <span

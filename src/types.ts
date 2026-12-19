@@ -13,6 +13,8 @@ export interface MediaItem {
   backdrop_path: string | null
   genres: string[]
   keywords: string[]
+  cast?: string[]
+  directors?: string[]
   release_year: number
   runtime: number | null
   vote_average: number
@@ -20,6 +22,7 @@ export interface MediaItem {
   original_language: string
   source: 'tmdb' | 'mock'
   accent?: string
+  enriched?: boolean
 }
 
 export interface ScoredMediaItem extends MediaItem {
@@ -64,6 +67,8 @@ export interface TasteWeights {
   genres: Record<string, number>
   keywords: Record<string, number>
   decades: Record<string, number>
+  people: Record<string, number>
+  languages: Record<string, number>
   updated_at?: string
 }
 

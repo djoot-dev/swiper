@@ -355,6 +355,24 @@ const animateState = computed(() => {
             </div>
           </div>
 
+          <div v-if="item.directors?.length">
+            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              {{ item.media_type === 'tv' ? 'Created by' : 'Directed by' }}
+            </p>
+            <p class="text-sm text-zinc-200">
+              {{ item.directors.join(', ') }}
+            </p>
+          </div>
+
+          <div v-if="item.cast?.length">
+            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              Cast
+            </p>
+            <p class="text-sm text-zinc-300">
+              {{ item.cast.join(' · ') }}
+            </p>
+          </div>
+
           <div v-if="item.keywords.length">
             <p class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               Vibe &amp; Themes
