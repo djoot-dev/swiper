@@ -13,21 +13,24 @@ import {
   Lock,
   Flame,
   Loader2,
+  RefreshCw,
 } from 'lucide-vue-next'
 import type {
   Profile,
   ScoredMediaItem,
   SwipeAction,
+  SwipeRecord,
   TasteWeights,
 } from '../types'
 import { posterUrl } from '../lib/tmdb'
-import { topTraits } from '../lib/recommender'
+import { getTopAffinityGenres } from '../lib/recommender'
 
 const UNLOCK_THRESHOLD = 20
 
 const props = defineProps<{
   activeProfile: Profile
   deck: ScoredMediaItem[]
+  allSwipes: SwipeRecord[]
   memberWeights: TasteWeights[]
   swipeCount: number
   loadingMore: boolean
@@ -37,6 +40,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'swipe', item: ScoredMediaItem, action: SwipeAction): void
   (e: 'loadMore'): void
+  (e: 'refresh'): void
   (e: 'goDiscover'): void
 }>()
 
@@ -50,18 +54,12 @@ const progressPct = computed(() =>
   Math.min(100, Math.round((props.swipeCount / UNLOCK_THRESHOLD) * 100))
 )
 
-const scoreBounds = computed(() => {
-  if (props.deck.length === 0) return { min: 0, max: 1 }
-  const scores = props.deck.map((i) => i.score)
-  const min = Math.min(...scores)
-  const max = Math.max(...scores)
-  return { min, max: max === min ? min + 1 : max }
-})
-
 function matchPercent(item: ScoredMediaItem): number {
-  const { min, max } = scoreBounds.value
-  const ratio = Math.max(0, Math.min(1, (item.score - min) / (max - min)))
-  return Math.round(62 + ratio * 36)
+  if (typeof item.match_percent === 'number' && Number.isFinite(item.match_percent)) {
+    return item.match_percent
+  }
+  const sigmoid = 1 / (1 + Math.exp(-(item.score - 0.85) * 0.62))
+  return Math.round(Math.max(32, Math.min(98, sigmoid * 100)))
 }
 
 const topPicks = computed(() =>
@@ -70,33 +68,42 @@ const topPicks = computed(() =>
     .slice(0, 10)
 )
 
+const consensusPicks = computed(() => {
+  const topIds = new Set(
+    topPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`)
+  )
+  return props.deck
+    .filter(
+      (i) =>
+        (i.consensus_count ?? 0) >= 1 &&
+        !topIds.has(`${i.media_type}:${i.tmdb_id}`)
+    )
+    .sort((a, b) => (b.consensus_count ?? 0) - (a.consensus_count ?? 0) || b.score - a.score)
+    .slice(0, 10)
+})
+
 const wildcardPicks = computed(() =>
   props.deck
     .filter((i) => i.isExplore)
     .slice(0, 10)
 )
 
-const blendedTopGenres = computed(() => {
-  const totals: Record<string, number> = {}
-  for (const w of props.memberWeights) {
-    for (const [genre, score] of Object.entries(w.genres)) {
-      totals[genre] = (totals[genre] ?? 0) + score
-    }
-  }
-  return topTraits(totals, 3).map((t) => t.label)
-})
+const blendedTopGenres = computed(() =>
+  getTopAffinityGenres(props.allSwipes, 3)
+)
 
 const genreShelves = computed(() => {
-  const topIds = new Set(
-    topPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`)
-  )
+  const usedIds = new Set([
+    ...topPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`),
+    ...consensusPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`),
+  ])
   return blendedTopGenres.value
     .map((genre) => {
       const items = props.deck
         .filter(
           (item) =>
             item.genres.includes(genre) &&
-            !topIds.has(`${item.media_type}:${item.tmdb_id}`)
+            !usedIds.has(`${item.media_type}:${item.tmdb_id}`)
         )
         .slice(0, 10)
       return { genre, items }
@@ -173,9 +180,21 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
           </p>
           <h2 class="mt-0.5 text-xl font-bold text-white">Top Matches</h2>
         </div>
-        <span class="text-[11px] text-zinc-500">
-          {{ deck.length }} picks ready
-        </span>
+        <div class="flex items-center gap-2">
+          <span class="text-[11px] text-zinc-500">
+            {{ deck.length }} picks
+          </span>
+          <button
+            type="button"
+            class="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-zinc-900 text-zinc-300 transition hover:bg-zinc-800 hover:text-amber-300 disabled:opacity-50"
+            :disabled="loadingMore"
+            aria-label="Refresh recommendations"
+            title="Refresh recommendations"
+            @click="emit('refresh')"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="loadingMore ? 'animate-spin' : ''" />
+          </button>
+        </div>
       </div>
 
       <!-- Empty state -->
@@ -277,6 +296,51 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
           </div>
         </button>
       </div>
+
+      <!-- Seed Consensus Shelf -->
+      <section v-if="consensusPicks.length >= 2" class="space-y-2.5">
+        <h3 class="text-sm font-bold text-white">
+          Picked from <span class="text-amber-400">your favorites</span>
+        </h3>
+        <div class="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
+          <button
+            v-for="item in consensusPicks"
+            :key="`${item.media_type}:${item.tmdb_id}`"
+            type="button"
+            class="w-[128px] shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
+            @click="selected = item"
+          >
+            <div
+              class="relative aspect-[2/3] w-full overflow-hidden"
+              :style="{
+                background: `linear-gradient(155deg, ${item.accent ?? '#4f46e5'}, #09090b)`,
+              }"
+            >
+              <img
+                v-if="posterUrl(item.poster_path)"
+                :src="posterUrl(item.poster_path)!"
+                :alt="item.title"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+                class="h-full w-full object-cover"
+              />
+              <span
+                class="absolute left-1.5 top-1.5 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 backdrop-blur-md"
+              >
+                {{ matchPercent(item) }}%
+              </span>
+            </div>
+            <div class="p-2">
+              <p class="truncate text-xs font-semibold text-white">
+                {{ item.title }}
+              </p>
+              <p class="mt-0.5 truncate text-[10px] text-zinc-400">
+                {{ item.reason }}
+              </p>
+            </div>
+          </button>
+        </div>
+      </section>
 
       <!-- Genre Shelves -->
       <section

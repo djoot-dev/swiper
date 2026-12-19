@@ -11,8 +11,23 @@ export interface CatalogResponse {
 export interface CatalogRequestOptions {
   page?: number
   genres?: string[]
+  excludeGenres?: string[]
   seedMovies?: number[]
   seedTv?: number[]
+}
+
+export interface ForYouSeed {
+  id: number
+  title: string
+}
+
+export interface ForYouRequestOptions {
+  page?: number
+  genres?: string[]
+  excludeGenres?: string[]
+  seedMovies?: ForYouSeed[]
+  seedTv?: ForYouSeed[]
+  excludeKeys?: string[]
 }
 
 export interface EnrichedMetadata {
@@ -29,10 +44,10 @@ export async function fetchMediaCatalog(
   mediaType: MediaFilter,
   options: CatalogRequestOptions = {}
 ): Promise<CatalogResponse> {
-  const { page = 1, genres = [], seedMovies = [], seedTv = [] } = options
+  const { page = 1, genres = [], excludeGenres = [], seedMovies = [], seedTv = [] } = options
   try {
     const { data, error } = await supabase.functions.invoke('tmdb-proxy', {
-      body: { mediaType, page, genres, seedMovies, seedTv },
+      body: { mediaType, page, genres, excludeGenres, seedMovies, seedTv },
     })
     if (!error && Array.isArray(data?.items) && data.items.length > 0) {
       return {
@@ -54,6 +69,49 @@ export async function fetchMediaCatalog(
             mediaType === 'both' ? true : item.media_type === mediaType
           )
         : [],
+  }
+}
+
+export async function fetchForYouCatalog(
+  mediaType: MediaFilter,
+  options: ForYouRequestOptions = {}
+): Promise<CatalogResponse> {
+  const {
+    page = 1,
+    genres = [],
+    excludeGenres = [],
+    seedMovies = [],
+    seedTv = [],
+    excludeKeys = [],
+  } = options
+  try {
+    const { data, error } = await supabase.functions.invoke('tmdb-proxy', {
+      body: {
+        action: 'for_you',
+        mediaType,
+        page,
+        genres,
+        excludeGenres,
+        seedMovies,
+        seedTv,
+        excludeKeys,
+      },
+    })
+    if (!error && Array.isArray(data?.items)) {
+      return {
+        mode: data.mode === 'tmdb' ? 'tmdb' : 'mock',
+        page: Number(data.page ?? page),
+        items: data.items as MediaItem[],
+      }
+    }
+  } catch {
+    // Non-fatal: caller falls back to already-loaded catalog
+  }
+
+  return {
+    mode: 'mock',
+    page: 1,
+    items: [],
   }
 }
 

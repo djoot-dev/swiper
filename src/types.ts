@@ -23,10 +23,13 @@ export interface MediaItem {
   source: 'tmdb' | 'mock'
   accent?: string
   enriched?: boolean
+  recommended_by?: string[]
+  consensus_count?: number
 }
 
 export interface ScoredMediaItem extends MediaItem {
   score: number
+  match_percent?: number
   reason: string
   matchPartnerCount?: number
   isExplore?: boolean

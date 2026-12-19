@@ -14,14 +14,16 @@ import {
   SlidersHorizontal,
 } from 'lucide-vue-next'
 import { supabase } from './lib/supabase'
-import { fetchMediaCatalog, enrichMediaBatch } from './lib/tmdb'
+import { fetchMediaCatalog, fetchForYouCatalog, enrichMediaBatch } from './lib/tmdb'
 import {
   applySwipeToWeights,
   buildRankedDeck,
   emptyWeights,
+  getDislikedGenres,
+  getTopAffinityGenres,
+  getTopSeedSwipes,
   normalizeWeights,
   rebuildWeightsFromSwipes,
-  topTraits,
 } from './lib/recommender'
 import type {
   AppTab,
@@ -59,6 +61,12 @@ const loadingDeck = ref(false)
 const loadingMore = ref(false)
 const nextPage = ref(1)
 const hasMorePages = ref(true)
+
+const forYouCatalog = ref<MediaItem[]>([])
+const loadingForYou = ref(false)
+const forYouPage = ref(1)
+const hasMoreForYou = ref(true)
+const forYouLoadedForProfile = ref('')
 
 const allSwipes = ref<SwipeRecord[]>([])
 const memberWeights = ref<TasteWeights[]>([])
@@ -126,26 +134,155 @@ const rankedDeck = computed(() =>
     partnerPositiveKeys: partnerPositiveKeys.value,
     memberWeights: memberWeights.value,
     isShared: activeProfile.value?.type === 'shared',
+    allSwipes: allSwipes.value,
+    boostedGenres: boostedGenres.value,
+    includeExplore: true,
   })
 )
 
+const forYouDeck = computed(() => {
+  // Merge dedicated For You consensus pool with any already-loaded catalog items
+  const byKey = new Map<string, MediaItem>()
+  for (const item of forYouCatalog.value) {
+    byKey.set(`${item.media_type}:${item.tmdb_id}`, item)
+  }
+  for (const item of catalog.value) {
+    const key = `${item.media_type}:${item.tmdb_id}`
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, item)
+    } else if (!existing.enriched && item.enriched) {
+      byKey.set(key, {
+        ...existing,
+        keywords: item.keywords,
+        cast: item.cast,
+        directors: item.directors,
+        runtime: item.runtime ?? existing.runtime,
+        enriched: true,
+      })
+    }
+  }
+  return buildRankedDeck({
+    catalog: [...byKey.values()],
+    filter: mediaFilter.value,
+    mySwipedKeys: mySwipedKeys.value,
+    partnerPositiveKeys: partnerPositiveKeys.value,
+    memberWeights: memberWeights.value,
+    isShared: activeProfile.value?.type === 'shared',
+    allSwipes: allSwipes.value,
+    boostedGenres: boostedGenres.value,
+    includeExplore: false,
+  })
+})
+
 function getTasteHints() {
-  const fromWeights = myWeights.value
-    ? topTraits(myWeights.value.genres, 3).map((t) => t.label)
-    : []
-  const genres = [...new Set([...boostedGenres.value, ...fromWeights])].slice(0, 4)
-  const positive = mySwipes.value.filter(
-    (s) => s.action === 'like' || s.action === 'watchlist'
+  const fromAffinity = getTopAffinityGenres(mySwipes.value, 3)
+  const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
+  const excludeGenres = getDislikedGenres(mySwipes.value, genres, 3)
+  const seedMovies = getTopSeedSwipes(mySwipes.value, 'movie', 10).map((s) => s.id)
+  const seedTv = getTopSeedSwipes(mySwipes.value, 'tv', 10).map((s) => s.id)
+  return { genres, excludeGenres, seedMovies, seedTv }
+}
+
+function getForYouHints() {
+  const fromAffinity = getTopAffinityGenres(mySwipes.value, 3)
+  const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
+  const excludeGenres = getDislikedGenres(mySwipes.value, genres, 3)
+  const seedMovies = getTopSeedSwipes(mySwipes.value, 'movie', 10)
+  const seedTv = getTopSeedSwipes(mySwipes.value, 'tv', 10)
+  const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
+  return { genres, excludeGenres, seedMovies, seedTv, excludeKeys }
+}
+
+function mergeForYouItems(incoming: MediaItem[]) {
+  const byKey = new Map<string, MediaItem>()
+  for (const item of forYouCatalog.value) {
+    byKey.set(`${item.media_type}:${item.tmdb_id}`, item)
+  }
+  for (const item of incoming) {
+    const key = `${item.media_type}:${item.tmdb_id}`
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, item)
+    } else if ((item.consensus_count ?? 0) > (existing.consensus_count ?? 0)) {
+      byKey.set(key, {
+        ...existing,
+        consensus_count: item.consensus_count,
+        recommended_by: item.recommended_by ?? existing.recommended_by,
+      })
+    }
+  }
+  forYouCatalog.value = [...byKey.values()]
+}
+
+async function fetchForYouPool(reset = false) {
+  if (loadingForYou.value) return
+  if (reset) {
+    forYouPage.value = 1
+    hasMoreForYou.value = true
+  } else if (!hasMoreForYou.value) {
+    return
+  }
+
+  loadingForYou.value = true
+  try {
+    const pageToFetch = forYouPage.value
+    const res = await fetchForYouCatalog('both', {
+      page: pageToFetch,
+      ...getForYouHints(),
+    })
+    if (res.mode === 'tmdb' && res.items.length > 0) {
+      mergeForYouItems(res.items)
+      forYouPage.value = pageToFetch + 1
+      forYouLoadedForProfile.value = activeProfileId.value
+      void enrichForYouTop(12)
+    } else if (res.mode === 'mock') {
+      hasMoreForYou.value = false
+    } else {
+      hasMoreForYou.value = false
+    }
+  } finally {
+    loadingForYou.value = false
+  }
+}
+
+async function enrichForYouTop(maxItems = 12) {
+  if (catalogMode.value !== 'tmdb') return
+  const targets = forYouDeck.value
+    .filter((item) => {
+      if (item.source !== 'tmdb' || item.enriched) return false
+      const key = `${item.media_type}:${item.tmdb_id}`
+      return !enrichingKeys.has(key)
+    })
+    .slice(0, maxItems)
+
+  if (targets.length === 0) return
+  for (const t of targets) {
+    enrichingKeys.add(`${t.media_type}:${t.tmdb_id}`)
+  }
+
+  const enriched = await enrichMediaBatch(
+    targets.map((t) => ({ media_type: t.media_type, tmdb_id: t.tmdb_id }))
   )
-  const seedMovies = positive
-    .filter((s) => s.media_type === 'movie')
-    .slice(0, 8)
-    .map((s) => s.tmdb_id)
-  const seedTv = positive
-    .filter((s) => s.media_type === 'tv')
-    .slice(0, 8)
-    .map((s) => s.tmdb_id)
-  return { genres, seedMovies, seedTv }
+  if (enriched.length === 0) return
+
+  const byKey = new Map(enriched.map((e) => [`${e.media_type}:${e.tmdb_id}`, e]))
+  const patchList = (list: MediaItem[]) =>
+    list.map((item) => {
+      const patch = byKey.get(`${item.media_type}:${item.tmdb_id}`)
+      if (!patch) return item
+      return {
+        ...item,
+        keywords: patch.keywords.length > 0 ? patch.keywords : item.keywords,
+        cast: patch.cast,
+        directors: patch.directors,
+        runtime: patch.runtime ?? item.runtime,
+        original_language: patch.original_language || item.original_language,
+        enriched: true,
+      }
+    })
+  forYouCatalog.value = patchList(forYouCatalog.value)
+  catalog.value = patchList(catalog.value)
 }
 
 async function applyVibeBoost(selected: string[]) {
@@ -205,6 +342,9 @@ async function applyVibeBoost(selected: string[]) {
     void enrichUpcomingCandidates(12)
   } finally {
     loadingDeck.value = false
+  }
+  if (activeTab.value === 'picks') {
+    void fetchForYouPool(true)
   }
 }
 
@@ -785,6 +925,20 @@ watch(activeProfileId, async (id) => {
   if (id) {
     await loadProfileData(id)
     void ensureDeckDepth(12, 3)
+    if (activeTab.value === 'picks') {
+      void fetchForYouPool(true)
+    }
+  }
+})
+
+watch(activeTab, (tab) => {
+  if (
+    tab === 'picks' &&
+    session.value &&
+    mySwipes.value.length >= 20 &&
+    forYouLoadedForProfile.value !== activeProfileId.value
+  ) {
+    void fetchForYouPool(true)
   }
 })
 
@@ -971,13 +1125,15 @@ onUnmounted(() => unsubscribeRealtime())
       <RecommendationsView
         v-else-if="activeTab === 'picks' && activeProfile"
         :active-profile="activeProfile"
-        :deck="rankedDeck"
+        :deck="forYouDeck"
+        :all-swipes="allSwipes"
         :member-weights="memberWeights"
         :swipe-count="mySwipes.length"
-        :loading-more="loadingMore"
-        :has-more-pages="hasMorePages"
+        :loading-more="loadingForYou"
+        :has-more-pages="hasMoreForYou"
         @swipe="handleSwipe"
-        @load-more="ensureDeckDepth(rankedDeck.length + 25, 2)"
+        @load-more="fetchForYouPool(false)"
+        @refresh="fetchForYouPool(true)"
         @go-discover="activeTab = 'discover'"
       />
 

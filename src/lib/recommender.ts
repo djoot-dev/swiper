@@ -1,8 +1,10 @@
 import type {
   MediaFilter,
   MediaItem,
+  MediaType,
   ScoredMediaItem,
   SwipeAction,
+  SwipeRecord,
   TasteWeights,
 } from '../types'
 
@@ -11,6 +13,24 @@ const ACTION_WEIGHT: Record<SwipeAction, number> = {
   watchlist: 1.0,
   dislike: -1.5,
   skip: 0,
+}
+
+const DECAY_HALF_LIFE_DAYS = 120
+const DECAY_FLOOR = 0.45
+
+interface TraitStats {
+  pos: number
+  neg: number
+  total: number
+  rawCount: number
+}
+
+export interface AffinityMaps {
+  genres: Record<string, number>
+  keywords: Record<string, number>
+  decades: Record<string, number>
+  people: Record<string, number>
+  languages: Record<string, number>
 }
 
 export function getDecade(year: number): string {
@@ -30,7 +50,9 @@ export function emptyWeights(profileId: string, userId: string): TasteWeights {
   }
 }
 
-export function normalizeWeights(raw: Partial<TasteWeights> & { profile_id: string; user_id: string }): TasteWeights {
+export function normalizeWeights(
+  raw: Partial<TasteWeights> & { profile_id: string; user_id: string }
+): TasteWeights {
   return {
     profile_id: raw.profile_id,
     user_id: raw.user_id,
@@ -111,36 +133,254 @@ export function topTraits(
     .map(([label, score]) => ({ label, score }))
 }
 
-function blendMemberWeights(allWeights: TasteWeights[]) {
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+function recencyDecay(timestamp: string | undefined, nowMs: number): number {
+  if (!timestamp) return 1
+  const ts = new Date(timestamp).getTime()
+  if (!Number.isFinite(ts)) return 1
+  const ageDays = Math.max(0, (nowMs - ts) / (1000 * 60 * 60 * 24))
+  return Math.max(DECAY_FLOOR, Math.pow(0.5, ageDays / DECAY_HALF_LIFE_DAYS))
+}
+
+function bumpStat(
+  map: Record<string, TraitStats>,
+  key: string,
+  posAdd: number,
+  negAdd: number
+) {
+  const cur = map[key]
+  if (cur) {
+    cur.pos += posAdd
+    cur.neg += negAdd
+    cur.total += posAdd + negAdd
+    cur.rawCount += 1
+  } else {
+    map[key] = { pos: posAdd, neg: negAdd, total: posAdd + negAdd, rawCount: 1 }
+  }
+}
+
+/**
+ * Converts (pos, neg, total) counts into a bounded Bayesian-smoothed lift score in [-1.5, +1.5].
+ * Broad frequent genres like Drama that match the user's average like-rate center around 0
+ * instead of exploding to +80 after hundreds of swipes.
+ */
+function finalizeStats(
+  map: Record<string, TraitStats>,
+  prior: number,
+  alpha: number
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  const maxLift = Math.max(prior, 1 - prior, 0.25)
+  for (const [key, stat] of Object.entries(map)) {
+    if (stat.total <= 0) continue
+    const smoothedRate = (stat.pos + alpha * prior) / (stat.total + alpha)
+    const lift = smoothedRate - prior
+    const confidence = Math.sqrt(stat.total / (stat.total + alpha * 0.45))
+    out[key] = Number((clamp(lift / maxLift, -1, 1) * confidence * 1.5).toFixed(3))
+  }
+  return out
+}
+
+function buildUserAffinity(
+  swipes: SwipeRecord[],
+  nowMs: number
+): { affinity: AffinityMaps; genreStats: Record<string, TraitStats> } {
+  const genres: Record<string, TraitStats> = {}
+  const keywords: Record<string, TraitStats> = {}
+  const decades: Record<string, TraitStats> = {}
+  const people: Record<string, TraitStats> = {}
+  const languages: Record<string, TraitStats> = {}
+
+  let totalPos = 0
+  let totalNeg = 0
+
+  for (const s of swipes) {
+    if (!s.media_snapshot?.title) continue
+    if (s.action === 'skip') continue
+
+    const decay = recencyDecay(s.updated_at || s.created_at, nowMs)
+    const posAdd =
+      s.action === 'like' ? 1.0 * decay : s.action === 'watchlist' ? 0.65 * decay : 0
+    const negAdd = s.action === 'dislike' ? 1.0 * decay : 0
+
+    totalPos += posAdd
+    totalNeg += negAdd
+
+    const m = s.media_snapshot
+    for (const g of m.genres ?? []) bumpStat(genres, g, posAdd, negAdd)
+    for (const k of m.keywords ?? []) bumpStat(keywords, k, posAdd, negAdd)
+    for (const d of m.directors ?? []) bumpStat(people, d, posAdd * 1.25, negAdd * 1.25)
+    for (const c of m.cast ?? []) bumpStat(people, c, posAdd * 0.8, negAdd * 0.8)
+    if (m.original_language) {
+      bumpStat(languages, m.original_language.toLowerCase(), posAdd, negAdd)
+    }
+    bumpStat(decades, getDecade(m.release_year), posAdd, negAdd)
+  }
+
+  const prior = clamp((totalPos + 2) / (totalPos + totalNeg + 4), 0.15, 0.85)
+
+  return {
+    affinity: {
+      genres: finalizeStats(genres, prior, 6),
+      keywords: finalizeStats(keywords, prior, 3),
+      decades: finalizeStats(decades, prior, 6),
+      people: finalizeStats(people, prior, 2),
+      languages: finalizeStats(languages, prior, 6),
+    },
+    genreStats: genres,
+  }
+}
+
+/**
+ * Fallback normalization for persisted raw TasteWeights (used only when swipe rows aren't available).
+ */
+function normalizeLegacyWeights(w: TasteWeights): AffinityMaps {
+  const norm = (map: Record<string, number> | undefined, scale: number) => {
+    const out: Record<string, number> = {}
+    if (!map) return out
+    for (const [k, v] of Object.entries(map)) {
+      out[k] = Number((Math.tanh(v / scale) * 1.5).toFixed(3))
+    }
+    return out
+  }
+  return {
+    genres: norm(w.genres, 12),
+    keywords: norm(w.keywords, 6),
+    decades: norm(w.decades, 10),
+    people: norm(w.people, 4),
+    languages: norm(w.languages, 10),
+  }
+}
+
+export function getTopAffinityGenres(
+  swipes: SwipeRecord[],
+  limit = 3
+): string[] {
+  const { affinity, genreStats } = buildUserAffinity(swipes, Date.now())
+  return Object.entries(affinity.genres)
+    .filter(([g, score]) => score > 0.12 && (genreStats[g]?.rawCount ?? 0) >= 3)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([g]) => g)
+}
+
+export function getDislikedGenres(
+  swipes: SwipeRecord[],
+  excludeFromDrop: string[] = [],
+  limit = 3
+): string[] {
+  const protectedSet = new Set(excludeFromDrop)
+  if (protectedSet.has('Rom-Com')) {
+    protectedSet.add('Romance')
+    protectedSet.add('Comedy')
+  }
+  const { affinity, genreStats } = buildUserAffinity(swipes, Date.now())
+  return Object.entries(affinity.genres)
+    .filter(
+      ([g, score]) =>
+        !protectedSet.has(g) &&
+        score <= -0.35 &&
+        (genreStats[g]?.rawCount ?? 0) >= 5
+    )
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, limit)
+    .map(([g]) => g)
+}
+
+/**
+ * Selects a diverse mix of positive seed titles (half recent likes, half older high-rated distinct-genre likes)
+ * so TMDB /recommendations isn't stuck on the user's last 8 swipes.
+ */
+export function getTopSeedSwipes(
+  swipes: SwipeRecord[],
+  mediaType: MediaType,
+  limit = 10
+): Array<{ id: number; title: string }> {
+  const liked = swipes.filter(
+    (s) => s.media_type === mediaType && s.action === 'like' && s.media_snapshot?.title
+  )
+  const watchlisted = swipes.filter(
+    (s) => s.media_type === mediaType && s.action === 'watchlist' && s.media_snapshot?.title
+  )
+  const pool = liked.length >= 4 ? liked : [...liked, ...watchlisted]
+  if (pool.length === 0) return []
+
+  const picked: Array<{ id: number; title: string }> = []
+  const usedIds = new Set<number>()
+  const usedPrimaryGenres = new Set<string>()
+
+  const push = (s: SwipeRecord) => {
+    if (usedIds.has(s.tmdb_id)) return
+    usedIds.add(s.tmdb_id)
+    picked.push({ id: s.tmdb_id, title: s.media_snapshot.title })
+  }
+
+  // First half: most recent positive swipes (already sorted newest-first in App.vue)
+  const recentQuota = Math.ceil(limit / 2)
+  for (const s of pool) {
+    if (picked.length >= recentQuota) break
+    push(s)
+    const g0 = s.media_snapshot.genres?.[0]
+    if (g0) usedPrimaryGenres.add(g0)
+  }
+
+  // Second half: highest-rated older titles prioritizing genre diversity
+  const byRating = [...pool].sort(
+    (a, b) => (b.media_snapshot.vote_average ?? 0) - (a.media_snapshot.vote_average ?? 0)
+  )
+  for (const s of byRating) {
+    if (picked.length >= limit) break
+    if (usedIds.has(s.tmdb_id)) continue
+    const g0 = s.media_snapshot.genres?.[0]
+    if (g0 && usedPrimaryGenres.has(g0)) continue
+    push(s)
+    if (g0) usedPrimaryGenres.add(g0)
+  }
+
+  for (const s of byRating) {
+    if (picked.length >= limit) break
+    push(s)
+  }
+
+  return picked
+}
+
+function blendAffinities(profiles: AffinityMaps[]): AffinityMaps {
   const genres: Record<string, number> = {}
   const keywords: Record<string, number> = {}
   const decades: Record<string, number> = {}
   const people: Record<string, number> = {}
   const languages: Record<string, number> = {}
 
-  if (allWeights.length === 0) {
+  if (profiles.length === 0) {
     return { genres, keywords, decades, people, languages }
   }
+  if (profiles.length === 1) {
+    return profiles[0]
+  }
 
-  type Field = 'genres' | 'keywords' | 'decades' | 'people' | 'languages'
+  type Field = keyof AffinityMaps
   const keysFrom = (field: Field) => {
     const set = new Set<string>()
-    for (const w of allWeights) {
-      Object.keys(w[field] ?? {}).forEach((k) => set.add(k))
+    for (const p of profiles) {
+      Object.keys(p[field]).forEach((k) => set.add(k))
     }
     return [...set]
   }
 
-  // Consensus-biased blend: average score, slightly boosted when multiple members share positive affinity
+  // Consensus-biased blend over bounded [-1.5, +1.5] profiles
   const blendField = (field: Field, target: Record<string, number>) => {
     for (const k of keysFrom(field)) {
-      const vals = allWeights.map((w) => (w[field] ?? {})[k] ?? 0)
+      const vals = profiles.map((p) => p[field][k] ?? 0)
       const avg = vals.reduce((a, b) => a + b, 0) / vals.length
-      const positiveCount = vals.filter((v) => v > 0).length
-      const negativeCount = vals.filter((v) => v < 0).length
-      const bonus = positiveCount >= 2 ? 0.5 : 0
-      const veto = negativeCount >= 1 && avg < 0.8 ? -0.4 : 0
-      target[k] = avg + bonus + veto
+      const positiveCount = vals.filter((v) => v > 0.15).length
+      const negativeCount = vals.filter((v) => v < -0.25).length
+      const bonus = positiveCount >= 2 ? 0.25 : 0
+      const veto = negativeCount >= 1 && avg < 0.3 ? -0.35 : 0
+      target[k] = clamp(avg + bonus + veto, -1.5, 1.5)
     }
   }
 
@@ -153,6 +393,14 @@ function blendMemberWeights(allWeights: TasteWeights[]) {
   return { genres, keywords, decades, people, languages }
 }
 
+/**
+ * Calibrates raw score into a meaningful match percentage without min-max stretching weak decks.
+ */
+function scoreToMatchPercent(score: number): number {
+  const sigmoid = 1 / (1 + Math.exp(-(score - 0.85) * 0.62))
+  return Math.round(clamp(sigmoid * 100, 32, 98))
+}
+
 export function buildRankedDeck(params: {
   catalog: MediaItem[]
   filter: MediaFilter
@@ -160,7 +408,10 @@ export function buildRankedDeck(params: {
   partnerPositiveKeys: Map<string, number>
   memberWeights: TasteWeights[]
   isShared: boolean
-}) {
+  allSwipes?: SwipeRecord[]
+  boostedGenres?: string[]
+  includeExplore?: boolean
+}): ScoredMediaItem[] {
   const {
     catalog,
     filter,
@@ -168,13 +419,39 @@ export function buildRankedDeck(params: {
     partnerPositiveKeys,
     memberWeights,
     isShared,
+    allSwipes = [],
+    boostedGenres = [],
+    includeExplore = true,
   } = params
 
-  const blended = blendMemberWeights(memberWeights)
+  const nowMs = Date.now()
+
+  // Prefer normalized Bayesian lift computed directly from swipes; fall back to tanh-normalized weights
+  const profiles: AffinityMaps[] = []
+  if (allSwipes.length > 0) {
+    const byUser = new Map<string, SwipeRecord[]>()
+    for (const s of allSwipes) {
+      const list = byUser.get(s.user_id)
+      if (list) list.push(s)
+      else byUser.set(s.user_id, [s])
+    }
+    for (const userSwipes of byUser.values()) {
+      const ratedCount = userSwipes.filter((s) => s.action !== 'skip').length
+      if (ratedCount > 0) {
+        profiles.push(buildUserAffinity(userSwipes, nowMs).affinity)
+      }
+    }
+  } else {
+    for (const w of memberWeights) {
+      profiles.push(normalizeLegacyWeights(w))
+    }
+  }
+
+  const blended = blendAffinities(profiles)
   const hasSignals =
-    Object.values(blended.genres).some((v) => v !== 0) ||
-    Object.values(blended.keywords).some((v) => v !== 0) ||
-    Object.values(blended.people).some((v) => v !== 0)
+    Object.values(blended.genres).some((v) => Math.abs(v) > 0.05) ||
+    Object.values(blended.keywords).some((v) => Math.abs(v) > 0.05) ||
+    Object.values(blended.people).some((v) => Math.abs(v) > 0.05)
 
   const candidates = catalog.filter((item) => {
     if (filter !== 'both' && item.media_type !== filter) return false
@@ -182,48 +459,95 @@ export function buildRankedDeck(params: {
     return !mySwipedKeys.has(key)
   })
 
-  const scored = candidates.map((item) => {
+  const scored: Array<ScoredMediaItem & { genreScore: number }> = candidates.map((item) => {
     const key = `${item.media_type}:${item.tmdb_id}`
     const partnerLikes = partnerPositiveKeys.get(key) ?? 0
+    const consensusCount = item.consensus_count ?? 0
+    const recommendedBy = item.recommended_by ?? []
 
-    let score = item.vote_average * 0.45 + item.popularity * 0.02
+    // Quality base (cult gems aren't crushed by blockbusters thanks to log10 popularity)
+    const qualityBase =
+      (item.vote_average - 5.5) * 0.45 + Math.log10(Math.max(1, item.popularity)) * 0.2
+    let score = qualityBase
+
+    // 1. Genres: average across item genres (prevents 5-genre movies dominating 1-genre movies)
     const matchedGenres: Array<{ g: string; val: number }> = []
-    const matchedKeywords: Array<{ k: string; val: number }> = []
-    const matchedPeople: Array<{ name: string; val: number; isDirector: boolean }> = []
-
+    let genreSum = 0
+    let minGenreVal = 0
     for (const g of item.genres) {
       const val = blended.genres[g] ?? 0
-      score += val * 1.0
-      if (val > 0.4) matchedGenres.push({ g, val })
+      genreSum += val
+      if (val < minGenreVal) minGenreVal = val
+      if (val > 0.18) matchedGenres.push({ g, val })
     }
+    const genreAvg = item.genres.length > 0 ? genreSum / item.genres.length : 0
+    const strongVetoPenalty = minGenreVal < -0.55 ? (minGenreVal + 0.55) * 1.4 : 0
+    const genreContribution = genreAvg * 2.2 + strongVetoPenalty
+    score += genreContribution
 
+    // 2. Keywords: average of top 3 strongest signals (positive or negative)
+    const matchedKeywords: Array<{ k: string; val: number }> = []
+    const kwVals: number[] = []
     for (const k of item.keywords) {
       const val = blended.keywords[k] ?? 0
-      score += val * 0.75
-      if (val > 0.4) matchedKeywords.push({ k, val })
+      if (val !== 0) kwVals.push(val)
+      if (val > 0.2) matchedKeywords.push({ k, val })
+    }
+    if (kwVals.length > 0) {
+      const topKw = kwVals.sort((a, b) => Math.abs(b) - Math.abs(a)).slice(0, 3)
+      const kwAvg = topKw.reduce((a, b) => a + b, 0) / topKw.length
+      score += kwAvg * 1.8
     }
 
-    for (const d of item.directors ?? []) {
-      const val = blended.people[d] ?? 0
-      score += val * 1.4
-      if (val > 0.5) matchedPeople.push({ name: d, val, isDirector: true })
+    // 3. Directors / Creators & Cast
+    const matchedPeople: Array<{ name: string; val: number; isDirector: boolean }> = []
+    const directors = item.directors ?? []
+    if (directors.length > 0) {
+      const dVals = directors.map((d) => {
+        const val = blended.people[d] ?? 0
+        if (val > 0.2) matchedPeople.push({ name: d, val, isDirector: true })
+        return val
+      })
+      score += (dVals.reduce((a, b) => a + b, 0) / dVals.length) * 2.6
     }
 
-    for (const c of item.cast ?? []) {
-      const val = blended.people[c] ?? 0
-      score += val * 0.55
-      if (val > 0.4) matchedPeople.push({ name: c, val, isDirector: false })
+    const cast = item.cast ?? []
+    if (cast.length > 0) {
+      const cVals = cast
+        .map((c) => {
+          const val = blended.people[c] ?? 0
+          if (val > 0.2) matchedPeople.push({ name: c, val, isDirector: false })
+          return val
+        })
+        .sort((a, b) => Math.abs(b) - Math.abs(a))
+        .slice(0, 2)
+      score += (cVals.reduce((a, b) => a + b, 0) / cVals.length) * 1.4
     }
 
+    // 4. Language & Decade
     if (item.original_language) {
-      const langVal = blended.languages[item.original_language.toLowerCase()] ?? 0
-      score += langVal * 0.35
+      score += (blended.languages[item.original_language.toLowerCase()] ?? 0) * 0.9
+    }
+    score += (blended.decades[getDecade(item.release_year)] ?? 0) * 0.7
+
+    // 5. TMDB multi-seed consensus bonus (strong collaborative signal)
+    if (consensusCount > 0) {
+      score += Math.min(consensusCount, 5) * 1.4
     }
 
-    const dec = getDecade(item.release_year)
-    score += (blended.decades[dec] ?? 0) * 0.35
+    // 6. Explicit Vibe Picker boost
+    if (boostedGenres.length > 0) {
+      const matchesRomCom =
+        boostedGenres.includes('Rom-Com') &&
+        item.genres.includes('Romance') &&
+        item.genres.includes('Comedy')
+      const matchesOther = item.genres.some((g) => boostedGenres.includes(g))
+      if (matchesRomCom || matchesOther) {
+        score += 1.2
+      }
+    }
 
-    // In shared profiles, strongly prioritize titles another member already liked/watchlisted
+    // 7. Shared space partner bonus
     if (isShared && partnerLikes > 0) {
       score += partnerLikes * 3.5
     }
@@ -238,18 +562,23 @@ export function buildRankedDeck(params: {
         partnerLikes > 1
           ? `${partnerLikes} members already liked this`
           : 'Partner liked this'
+    } else if (consensusCount >= 2) {
+      reason =
+        recommendedBy.length > 0
+          ? `Like ${recommendedBy[0]} + ${consensusCount - 1} more`
+          : `Recommended by ${consensusCount} favorites`
+    } else if (consensusCount === 1 && recommendedBy.length > 0) {
+      reason = `Because you liked ${recommendedBy[0]}`
     } else if (matchedPeople.length > 0) {
       const top = matchedPeople[0]
-      reason = top.isDirector
-        ? `From ${top.name}`
-        : `Features ${top.name}`
+      reason = top.isDirector ? `From ${top.name}` : `Features ${top.name}`
     } else if (matchedKeywords.length > 0) {
       const vibes = matchedKeywords.slice(0, 2).map((x) => x.k)
       reason = `Vibe: ${vibes.join(' · ')}`
     } else if (hasSignals && matchedGenres.length > 0) {
       const names = matchedGenres.slice(0, 2).map((x) => x.g)
       reason = `Because you like ${names.join(' & ')}`
-    } else if (item.vote_average >= 8.4) {
+    } else if (item.vote_average >= 8.2) {
       reason = 'Top-rated crowd favorite'
     } else if (item.release_year >= 2023) {
       reason = 'Fresh standout release'
@@ -258,21 +587,29 @@ export function buildRankedDeck(params: {
     return {
       ...item,
       score,
+      match_percent: scoreToMatchPercent(score),
       reason,
       matchPartnerCount: partnerLikes,
+      genreScore: genreAvg,
     }
   })
 
   if (!hasSignals && partnerPositiveKeys.size === 0) {
-    return scored.sort(
-      (a, b) => b.popularity + b.vote_average * 3 - (a.popularity + a.vote_average * 3)
-    )
+    return scored
+      .sort((a, b) => b.popularity + b.vote_average * 3 - (a.popularity + a.vote_average * 3))
+      .map(({ genreScore: _gs, ...rest }) => rest)
   }
 
   const byScore = [...scored].sort((a, b) => b.score - a.score)
-  const byQuality = [...scored].sort(
-    (a, b) => b.vote_average * 10 + b.popularity - (a.vote_average * 10 + a.popularity)
-  )
+
+  if (!includeExplore) {
+    return byScore.map(({ genreScore: _gs, ...rest }) => rest)
+  }
+
+  // Explore/wildcard pool respects negative tastes instead of blindly showing disliked genres
+  const byQuality = [...scored]
+    .filter((i) => i.genreScore >= -0.4 && i.score >= -0.5)
+    .sort((a, b) => b.vote_average * 10 + Math.log10(b.popularity + 1) * 5 - (a.vote_average * 10 + Math.log10(a.popularity + 1) * 5))
 
   const result: ScoredMediaItem[] = []
   const used = new Set<string>()
@@ -281,9 +618,9 @@ export function buildRankedDeck(params: {
 
   while (result.length < scored.length) {
     const pickExplore = (result.length + 1) % 3 === 0
-    if (pickExplore) {
+    if (pickExplore && eIdx < byQuality.length) {
       while (eIdx < byQuality.length) {
-        const candidate = byQuality[eIdx++]
+        const { genreScore: _gs, ...candidate } = byQuality[eIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)
@@ -293,14 +630,16 @@ export function buildRankedDeck(params: {
             reason:
               candidate.matchPartnerCount && candidate.matchPartnerCount > 0
                 ? candidate.reason
-                : 'Wildcard discovery pick',
+                : candidate.consensus_count && candidate.consensus_count > 0
+                  ? candidate.reason
+                  : 'Wildcard discovery pick',
           })
           break
         }
       }
     } else {
       while (sIdx < byScore.length) {
-        const candidate = byScore[sIdx++]
+        const { genreScore: _gs, ...candidate } = byScore[sIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)
