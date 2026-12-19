@@ -10,6 +10,7 @@ import {
   LogOut,
   Sparkles,
   Loader2,
+  Trash2,
 } from 'lucide-vue-next'
 import type { Profile, ProfileMember, TasteWeights } from '../types'
 import { topTraits } from '../lib/recommender'
@@ -19,6 +20,7 @@ const props = defineProps<{
   activeProfileId: string
   members: ProfileMember[]
   userEmail: string
+  currentUserId: string
   activeWeights: TasteWeights | null
   swipeCount: number
 }>()
@@ -27,6 +29,8 @@ const emit = defineEmits<{
   (e: 'select', profileId: string): void
   (e: 'createShared', name: string): Promise<void>
   (e: 'joinShared', code: string): Promise<void>
+  (e: 'leaveShared', profileId: string): Promise<void>
+  (e: 'deleteShared', profileId: string): Promise<void>
   (e: 'signOut'): void
 }>()
 
@@ -34,6 +38,8 @@ const newName = ref('')
 const inviteInput = ref('')
 const creating = ref(false)
 const joining = ref(false)
+const confirmAction = ref<'leave' | 'delete' | null>(null)
+const actionBusy = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 const copiedCode = ref<string | null>(null)
 
@@ -55,6 +61,34 @@ const topPeople = computed(() =>
 const activeProfile = computed(() =>
   props.profiles.find((p) => p.id === props.activeProfileId)
 )
+
+const isOwnerOfActive = computed(() => {
+  const me = props.members.find((m) => m.user_id === props.currentUserId)
+  return me?.role === 'owner'
+})
+
+async function handleLeaveOrDelete() {
+  if (!activeProfile.value || !confirmAction.value) return
+  feedback.value = null
+  actionBusy.value = true
+  try {
+    if (confirmAction.value === 'delete') {
+      await emit('deleteShared', activeProfile.value.id)
+      feedback.value = { type: 'ok', text: 'Shared space deleted.' }
+    } else {
+      await emit('leaveShared', activeProfile.value.id)
+      feedback.value = { type: 'ok', text: 'Left shared space.' }
+    }
+    confirmAction.value = null
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Action failed.',
+    }
+  } finally {
+    actionBusy.value = false
+  }
+}
 
 async function handleCreate() {
   if (!newName.value.trim()) return
@@ -256,9 +290,9 @@ async function copyCode(code: string) {
     <!-- Members in active shared profile -->
     <section
       v-if="activeProfile?.type === 'shared' && members.length > 0"
-      class="rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
+      class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
     >
-      <p class="mb-2.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+      <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500">
         Members in {{ activeProfile.name }}
       </p>
       <div class="flex flex-wrap gap-2">
@@ -273,6 +307,58 @@ async function copyCode(code: string) {
             >· host</span
           >
         </span>
+      </div>
+
+      <div class="border-t border-white/10 pt-3">
+        <div
+          v-if="confirmAction"
+          class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2"
+        >
+          <span class="text-xs text-rose-200">
+            {{
+              confirmAction === 'delete'
+                ? 'Delete this space for everyone?'
+                : 'Leave this shared space?'
+            }}
+          </span>
+          <div class="flex shrink-0 gap-1.5">
+            <button
+              type="button"
+              class="rounded-lg bg-white/10 px-2.5 py-1 text-xs font-medium text-zinc-200"
+              @click="confirmAction = null"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              :disabled="actionBusy"
+              class="rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
+              @click="handleLeaveOrDelete"
+            >
+              {{ confirmAction === 'delete' ? 'Delete' : 'Leave' }}
+            </button>
+          </div>
+        </div>
+
+        <button
+          v-else-if="isOwnerOfActive"
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-rose-300 transition hover:bg-rose-500/10"
+          @click="confirmAction = 'delete'"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+          Delete shared space
+        </button>
+
+        <button
+          v-else
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-rose-300 transition hover:bg-rose-500/10"
+          @click="confirmAction = 'leave'"
+        >
+          <LogOut class="h-3.5 w-3.5" />
+          Leave shared space
+        </button>
       </div>
     </section>
 

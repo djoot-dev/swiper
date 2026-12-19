@@ -660,6 +660,31 @@ async function handleJoinShared(code: string) {
   }
 }
 
+async function handleLeaveShared(profileId: string) {
+  const uid = currentUserId.value
+  if (!uid) return
+  const { error } = await supabase
+    .from('profile_members')
+    .delete()
+    .eq('profile_id', profileId)
+    .eq('user_id', uid)
+  if (error) throw error
+  await loadProfiles()
+  const personal = profiles.value.find((p) => p.type === 'personal')
+  if (personal) activeProfileId.value = personal.id
+}
+
+async function handleDeleteShared(profileId: string) {
+  const { error } = await supabase
+    .from('profiles')
+    .delete()
+    .eq('id', profileId)
+  if (error) throw error
+  await loadProfiles()
+  const personal = profiles.value.find((p) => p.type === 'personal')
+  if (personal) activeProfileId.value = personal.id
+}
+
 async function handleSignOut() {
   unsubscribeRealtime()
   await supabase.auth.signOut()
@@ -881,6 +906,7 @@ onUnmounted(() => unsubscribeRealtime())
         :my-swipes="mySwipes"
         :all-swipes="allSwipes"
         :current-user-id="currentUserId"
+        :member-count="members.length"
         @remove-swipe="handleRemoveSwipe"
       />
 
@@ -890,11 +916,14 @@ onUnmounted(() => unsubscribeRealtime())
         :active-profile-id="activeProfileId"
         :members="members"
         :user-email="userEmail"
+        :current-user-id="currentUserId"
         :active-weights="myWeights"
         :swipe-count="mySwipes.length"
         @select="selectProfile"
         @create-shared="handleCreateShared"
         @join-shared="handleJoinShared"
+        @leave-shared="handleLeaveShared"
+        @delete-shared="handleDeleteShared"
         @sign-out="handleSignOut"
       />
     </main>

@@ -18,6 +18,7 @@ const props = defineProps<{
   mySwipes: SwipeRecord[]
   allSwipes: SwipeRecord[]
   currentUserId: string
+  memberCount: number
 }>()
 
 const emit = defineEmits<{
@@ -28,17 +29,25 @@ const subTab = ref<'watchlist' | 'liked' | 'matches'>(
   props.activeProfile.type === 'shared' ? 'matches' : 'watchlist'
 )
 
+const matchFilter = ref<'all' | 'watch_together' | 'both_loved'>('all')
+
 const watchlist = computed(() =>
   props.mySwipes.filter((s) => s.action === 'watchlist')
 )
 
 const liked = computed(() => props.mySwipes.filter((s) => s.action === 'like'))
 
+type MatchKind = 'both_watchlist' | 'recommend' | 'both_loved'
+
 const matches = computed(() => {
   if (props.activeProfile.type !== 'shared') return []
   const byMedia = new Map<
     string,
-    { media: MediaItem; userIds: Set<string>; latestAt: string }
+    {
+      media: MediaItem
+      actions: Map<string, 'like' | 'watchlist'>
+      latestAt: string
+    }
   >()
 
   for (const s of props.allSwipes) {
@@ -46,32 +55,77 @@ const matches = computed(() => {
     const key = `${s.media_type}:${s.tmdb_id}`
     const existing = byMedia.get(key)
     if (existing) {
-      existing.userIds.add(s.user_id)
+      existing.actions.set(s.user_id, s.action)
       if (s.updated_at > existing.latestAt) existing.latestAt = s.updated_at
     } else {
       byMedia.set(key, {
         media: s.media_snapshot,
-        userIds: new Set([s.user_id]),
+        actions: new Map([[s.user_id, s.action]]),
         latestAt: s.updated_at,
       })
     }
   }
 
   return [...byMedia.values()]
-    .filter((entry) => entry.userIds.size >= 2)
+    .filter((entry) => entry.actions.size >= 2)
+    .map((entry) => {
+      const vals = [...entry.actions.values()]
+      const watchlistCount = vals.filter((a) => a === 'watchlist').length
+      const likeCount = vals.filter((a) => a === 'like').length
+      let kind: MatchKind = 'both_loved'
+      if (watchlistCount === vals.length) kind = 'both_watchlist'
+      else if (watchlistCount >= 1 && likeCount >= 1) kind = 'recommend'
+      return {
+        media: entry.media,
+        matchCount: entry.actions.size,
+        kind,
+        latestAt: entry.latestAt,
+      }
+    })
     .sort((a, b) => b.latestAt.localeCompare(a.latestAt))
+})
+
+const filteredMatches = computed(() => {
+  if (matchFilter.value === 'watch_together') {
+    return matches.value.filter(
+      (m) => m.kind === 'both_watchlist' || m.kind === 'recommend'
+    )
+  }
+  if (matchFilter.value === 'both_loved') {
+    return matches.value.filter((m) => m.kind === 'both_loved')
+  }
+  return matches.value
 })
 
 const currentList = computed(() =>
   subTab.value === 'liked' ? liked.value : watchlist.value
 )
+
+function kindBadge(kind: MatchKind): { label: string; cls: string } {
+  if (kind === 'both_watchlist') {
+    return {
+      label: 'Watch together',
+      cls: 'bg-emerald-500/20 text-emerald-300',
+    }
+  }
+  if (kind === 'recommend') {
+    return {
+      label: 'Partner loved it',
+      cls: 'bg-sky-500/20 text-sky-300',
+    }
+  }
+  return {
+    label: 'Both loved',
+    cls: 'bg-amber-400/20 text-amber-200',
+  }
+}
 </script>
 
 <template>
   <div class="mx-auto flex h-full w-full max-w-md flex-col px-4 pt-3">
     <!-- Segmented control -->
     <div
-      class="mb-4 grid rounded-2xl border border-white/10 bg-zinc-900/80 p-1 text-xs font-semibold"
+      class="mb-3 grid rounded-2xl border border-white/10 bg-zinc-900/80 p-1 text-xs font-semibold"
       :class="activeProfile.type === 'shared' ? 'grid-cols-3' : 'grid-cols-2'"
     >
       <button
@@ -118,27 +172,79 @@ const currentList = computed(() =>
       </button>
     </div>
 
+    <!-- Match Rule Filter Chips -->
+    <div
+      v-if="subTab === 'matches' && activeProfile.type === 'shared' && matches.length > 0"
+      class="mb-3 flex gap-1.5 overflow-x-auto no-scrollbar"
+    >
+      <button
+        type="button"
+        class="shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition"
+        :class="
+          matchFilter === 'all'
+            ? 'border-white/20 bg-white text-zinc-950'
+            : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+        "
+        @click="matchFilter = 'all'"
+      >
+        All ({{ matches.length }})
+      </button>
+      <button
+        type="button"
+        class="shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition"
+        :class="
+          matchFilter === 'watch_together'
+            ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+            : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+        "
+        @click="matchFilter = 'watch_together'"
+      >
+        To Watch Together
+      </button>
+      <button
+        type="button"
+        class="shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition"
+        :class="
+          matchFilter === 'both_loved'
+            ? 'border-amber-400/40 bg-amber-400/20 text-amber-200'
+            : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+        "
+        @click="matchFilter = 'both_loved'"
+      >
+        Both Loved
+      </button>
+    </div>
+
     <div class="flex-1 overflow-y-auto pb-6 no-scrollbar">
       <!-- Matches list -->
       <template v-if="subTab === 'matches' && activeProfile.type === 'shared'">
         <div
-          v-if="matches.length === 0"
+          v-if="filteredMatches.length === 0"
           class="mt-10 flex flex-col items-center rounded-3xl border border-dashed border-white/10 bg-zinc-900/40 px-6 py-10 text-center"
         >
           <Sparkles class="mb-3 h-7 w-7 text-emerald-400" />
-          <p class="text-sm font-semibold text-white">No mutual matches yet</p>
+          <p class="text-sm font-semibold text-white">
+            {{ matches.length === 0 ? 'No mutual matches yet' : 'No matches in this filter' }}
+          </p>
           <p class="mt-1 text-xs text-zinc-400">
-            Keep swiping in <strong>{{ activeProfile.name }}</strong>. When two
-            or more members Like or Watchlist the same title, it shows up here
-            instantly.
+            Keep swiping in <strong>{{ activeProfile.name }}</strong>. Mutual
+            <strong>Watchlist</strong> and <strong>Like</strong> picks show up
+            here instantly.
           </p>
         </div>
 
         <div v-else class="space-y-3">
           <div
-            v-for="entry in matches"
+            v-for="entry in filteredMatches"
             :key="`${entry.media.media_type}:${entry.media.tmdb_id}`"
-            class="flex items-center gap-3.5 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5"
+            class="flex items-center gap-3.5 rounded-2xl border p-3.5"
+            :class="
+              entry.kind === 'both_watchlist'
+                ? 'border-emerald-500/25 bg-emerald-500/[0.06]'
+                : entry.kind === 'recommend'
+                  ? 'border-sky-500/25 bg-sky-500/[0.06]'
+                  : 'border-amber-400/20 bg-amber-400/[0.05]'
+            "
           >
             <div
               class="relative flex h-16 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl text-white shadow"
@@ -159,11 +265,18 @@ const currentList = computed(() =>
               </template>
             </div>
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <span
-                  class="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300"
+                  class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  :class="kindBadge(entry.kind).cls"
                 >
-                  {{ entry.userIds.size }} matched
+                  {{ kindBadge(entry.kind).label }}
+                </span>
+                <span
+                  v-if="memberCount >= 3"
+                  class="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-200"
+                >
+                  {{ entry.matchCount }}/{{ memberCount }}
                 </span>
                 <span class="text-[11px] text-zinc-400">{{
                   entry.media.release_year
