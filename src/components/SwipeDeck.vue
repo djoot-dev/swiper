@@ -143,8 +143,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
           type="button"
           :disabled="!topCard"
           class="flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-300 shadow-lg transition hover:bg-amber-500/20 active:scale-90 disabled:opacity-30"
-          aria-label="Haven't seen"
-          title="Haven't Seen / Skip (↓)"
+          aria-label="Haven't seen (snooze 30 days)"
+          title="Haven't Seen · Snooze 30 days (↓)"
           @click="triggerAction('skip')"
         >
           <EyeOff class="h-5 w-5" />

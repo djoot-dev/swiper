@@ -82,9 +82,18 @@ const myWeights = computed(
     null
 )
 
+const SKIP_SNOOZE_MS = 30 * 24 * 60 * 60 * 1000 // 30 days
+
 const mySwipedKeys = computed(() => {
   const set = new Set<string>()
+  const now = Date.now()
   for (const s of mySwipes.value) {
+    if (s.action === 'skip') {
+      const ts = new Date(s.updated_at || s.created_at).getTime()
+      if (Number.isFinite(ts) && now - ts >= SKIP_SNOOZE_MS) {
+        continue
+      }
+    }
     set.add(`${s.media_type}:${s.tmdb_id}`)
   }
   return set
