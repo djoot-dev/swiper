@@ -2,7 +2,7 @@ export type MediaType = 'movie' | 'tv'
 export type MediaFilter = 'both' | 'movie' | 'tv'
 export type SwipeAction = 'like' | 'dislike' | 'watchlist' | 'skip'
 export type ProfileType = 'personal' | 'shared'
-export type AppTab = 'discover' | 'library' | 'profiles'
+export type AppTab = 'discover' | 'picks' | 'library' | 'profiles'
 
 export interface MediaItem {
   tmdb_id: number

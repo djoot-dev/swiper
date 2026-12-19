@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Session, RealtimeChannel } from '@supabase/supabase-js'
 import {
   Flame,
+  Sparkles,
   Bookmark,
   Users,
   User,
@@ -34,6 +35,7 @@ import type {
 } from './types'
 import AuthView from './components/AuthView.vue'
 import SwipeDeck from './components/SwipeDeck.vue'
+import RecommendationsView from './components/RecommendationsView.vue'
 import WatchlistView from './components/WatchlistView.vue'
 import ProfilesView from './components/ProfilesView.vue'
 import MatchModal from './components/MatchModal.vue'
@@ -647,7 +649,7 @@ onUnmounted(() => unsubscribeRealtime())
 
       <!-- Movies | Series | Both Toggle -->
       <div
-        v-if="activeTab === 'discover'"
+        v-if="activeTab === 'discover' || activeTab === 'picks'"
         class="flex items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
       >
         <button
@@ -712,6 +714,19 @@ onUnmounted(() => unsubscribeRealtime())
         @reset-skips="handleResetSkips"
       />
 
+      <RecommendationsView
+        v-else-if="activeTab === 'picks' && activeProfile"
+        :active-profile="activeProfile"
+        :deck="rankedDeck"
+        :member-weights="memberWeights"
+        :swipe-count="mySwipes.length"
+        :loading-more="loadingMore"
+        :has-more-pages="hasMorePages"
+        @swipe="handleSwipe"
+        @load-more="ensureDeckDepth(rankedDeck.length + 25, 2)"
+        @go-discover="activeTab = 'discover'"
+      />
+
       <WatchlistView
         v-else-if="activeTab === 'library' && activeProfile"
         :active-profile="activeProfile"
@@ -738,7 +753,7 @@ onUnmounted(() => unsubscribeRealtime())
 
     <!-- Bottom Tab Bar -->
     <nav
-      class="grid grid-cols-3 border-t border-white/[0.06] bg-zinc-950/95 px-2 pt-2 backdrop-blur-md pb-safe"
+      class="grid grid-cols-4 border-t border-white/[0.06] bg-zinc-950/95 px-2 pt-2 backdrop-blur-md pb-safe"
     >
       <button
         type="button"
@@ -750,6 +765,18 @@ onUnmounted(() => unsubscribeRealtime())
       >
         <Flame class="h-5 w-5" />
         <span>Discover</span>
+      </button>
+
+      <button
+        type="button"
+        class="relative flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        :class="
+          activeTab === 'picks' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+        "
+        @click="activeTab = 'picks'"
+      >
+        <Sparkles class="h-5 w-5" />
+        <span>For You</span>
       </button>
 
       <button
