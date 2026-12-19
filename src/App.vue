@@ -59,8 +59,11 @@ const catalog = ref<MediaItem[]>([])
 const catalogMode = ref<'tmdb' | 'mock'>('mock')
 const loadingDeck = ref(false)
 const loadingMore = ref(false)
+const deckInitialized = ref(false)
 const nextPage = ref(1)
 const hasMorePages = ref(true)
+const pinnedCardKeys = ref<string[]>([])
+const PINNED_STACK_SIZE = 3
 
 const forYouCatalog = ref<MediaItem[]>([])
 const loadingForYou = ref(false)
@@ -139,6 +142,47 @@ const rankedDeck = computed(() =>
     includeExplore: true,
   })
 )
+
+function mediaKey(item: Pick<MediaItem, 'media_type' | 'tmdb_id'>): string {
+  return `${item.media_type}:${item.tmdb_id}`
+}
+
+function syncPinnedCards(list: ScoredMediaItem[], reset = false) {
+  const available = new Set(list.map(mediaKey))
+  const next = reset ? [] : pinnedCardKeys.value.filter((k) => available.has(k))
+  const seen = new Set(next)
+  for (const item of list) {
+    if (next.length >= PINNED_STACK_SIZE) break
+    const key = mediaKey(item)
+    if (!seen.has(key)) {
+      seen.add(key)
+      next.push(key)
+    }
+  }
+  if (
+    next.length !== pinnedCardKeys.value.length ||
+    next.some((k, i) => k !== pinnedCardKeys.value[i])
+  ) {
+    pinnedCardKeys.value = next
+  }
+}
+
+watch(rankedDeck, (list) => syncPinnedCards(list), { immediate: true })
+
+const displayedDeck = computed<ScoredMediaItem[]>(() => {
+  const byKey = new Map(rankedDeck.value.map((item) => [mediaKey(item), item]))
+  const pinned: ScoredMediaItem[] = []
+  const pinnedSet = new Set<string>()
+  for (const key of pinnedCardKeys.value) {
+    const item = byKey.get(key)
+    if (item) {
+      pinned.push(item)
+      pinnedSet.add(key)
+    }
+  }
+  const rest = rankedDeck.value.filter((item) => !pinnedSet.has(mediaKey(item)))
+  return [...pinned, ...rest]
+})
 
 const forYouDeck = computed(() => {
   // Merge dedicated For You consensus pool with any already-loaded catalog items
@@ -331,6 +375,7 @@ async function applyVibeBoost(selected: string[]) {
 
   // Immediately pull a fresh page tuned to the selected vibes
   hasMorePages.value = true
+  pinnedCardKeys.value = []
   loadingDeck.value = true
   try {
     const res = await fetchMediaCatalog('both', {
@@ -339,6 +384,7 @@ async function applyVibeBoost(selected: string[]) {
     })
     catalogMode.value = res.mode
     mergeCatalogItems(res.items)
+    syncPinnedCards(rankedDeck.value, true)
     void enrichUpcomingCandidates(12)
   } finally {
     loadingDeck.value = false
@@ -455,6 +501,7 @@ async function loadCatalog() {
     hasMorePages.value = true
     await ensureDeckDepth(15, 3)
   } finally {
+    deckInitialized.value = true
     loadingDeck.value = false
   }
 }
@@ -772,6 +819,12 @@ async function handleUndo() {
   const uid = currentUserId.value
   if (!last || !targetId || !uid) return
 
+  const undoneKey = mediaKey(last.item)
+  pinnedCardKeys.value = [
+    undoneKey,
+    ...pinnedCardKeys.value.filter((k) => k !== undoneKey),
+  ].slice(0, PINNED_STACK_SIZE)
+
   allSwipes.value = allSwipes.value.filter(
     (s) =>
       !(
@@ -822,6 +875,7 @@ async function handleResetSkips() {
   const uid = currentUserId.value
   if (!targetId || !uid) return
 
+  pinnedCardKeys.value = []
   allSwipes.value = allSwipes.value.filter(
     (s) => !(s.user_id === uid && s.action === 'skip')
   )
@@ -914,6 +968,8 @@ async function handleSignOut() {
   allSwipes.value = []
   memberWeights.value = []
   members.value = []
+  pinnedCardKeys.value = []
+  deckInitialized.value = false
 }
 
 function selectProfile(id: string) {
@@ -923,7 +979,9 @@ function selectProfile(id: string) {
 
 watch(activeProfileId, async (id) => {
   if (id) {
+    pinnedCardKeys.value = []
     await loadProfileData(id)
+    syncPinnedCards(rankedDeck.value, true)
     void ensureDeckDepth(12, 3)
     if (activeTab.value === 'picks') {
       void fetchForYouPool(true)
@@ -943,6 +1001,8 @@ watch(activeTab, (tab) => {
 })
 
 watch(mediaFilter, () => {
+  pinnedCardKeys.value = []
+  syncPinnedCards(rankedDeck.value, true)
   if (session.value) {
     void ensureDeckDepth(10, 3)
   }
@@ -953,12 +1013,13 @@ onMounted(async () => {
   session.value = data.session
   authReady.value = true
 
-  supabase.auth.onAuthStateChange((_event, nextSession) => {
+  supabase.auth.onAuthStateChange((event, nextSession) => {
+    const hadSession = Boolean(session.value)
     session.value = nextSession
-    if (nextSession) {
+    if (nextSession && event === 'SIGNED_IN' && !hadSession) {
       loadProfiles()
       loadCatalog()
-    } else {
+    } else if (!nextSession) {
       unsubscribeRealtime()
     }
   })
@@ -1113,13 +1174,18 @@ onUnmounted(() => unsubscribeRealtime())
     <main class="min-h-0 flex-1 overflow-hidden">
       <SwipeDeck
         v-if="activeTab === 'discover'"
-        :deck="rankedDeck"
+        :deck="displayedDeck"
         :can-undo="undoStack.length > 0"
         :catalog-mode="catalogMode"
         :loading="loadingDeck"
+        :loading-more="loadingMore"
+        :has-more-pages="hasMorePages"
+        :initialized="deckInitialized"
+        :media-filter="mediaFilter"
         @swipe="handleSwipe"
         @undo="handleUndo"
         @reset-skips="handleResetSkips"
+        @load-more="ensureDeckDepth(12, 4)"
       />
 
       <RecommendationsView

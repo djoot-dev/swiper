@@ -9,7 +9,7 @@ import {
   RotateCcw,
   Sparkles,
 } from 'lucide-vue-next'
-import type { ScoredMediaItem, SwipeAction } from '../types'
+import type { MediaFilter, ScoredMediaItem, SwipeAction } from '../types'
 import SwipeCard from './SwipeCard.vue'
 
 const props = defineProps<{
@@ -17,16 +17,35 @@ const props = defineProps<{
   canUndo: boolean
   catalogMode: 'tmdb' | 'mock'
   loading: boolean
+  loadingMore: boolean
+  hasMorePages: boolean
+  initialized: boolean
+  mediaFilter: MediaFilter
 }>()
 
 const emit = defineEmits<{
   (e: 'swipe', item: ScoredMediaItem, action: SwipeAction): void
   (e: 'undo'): void
   (e: 'resetSkips'): void
+  (e: 'loadMore'): void
 }>()
 
 const visibleCards = computed(() => props.deck.slice(0, 3))
 const topCard = computed(() => visibleCards.value[0] ?? null)
+
+const showSkeleton = computed(
+  () =>
+    !props.initialized ||
+    props.loading ||
+    (visibleCards.value.length === 0 && props.loadingMore)
+)
+
+const loadingLabel = computed(() => {
+  if (!props.initialized || props.loading) return 'Tuning your deck…'
+  if (props.mediaFilter === 'movie') return 'Finding more movies…'
+  if (props.mediaFilter === 'tv') return 'Finding more series…'
+  return 'Finding more titles…'
+})
 
 function triggerAction(action: SwipeAction) {
   if (!topCard.value) return
@@ -67,17 +86,80 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
   <div class="flex h-full flex-col items-center justify-between px-4 pb-2 pt-2">
     <!-- Card stack container -->
     <div class="relative w-full max-w-[390px] flex-1 min-h-0">
-      <div
-        v-if="loading"
-        class="flex h-full w-full items-center justify-center rounded-[28px] border border-white/10 bg-zinc-900/60"
-      >
-        <div class="flex flex-col items-center gap-3 text-zinc-400">
-          <Sparkles class="h-7 w-7 animate-pulse text-amber-400" />
-          <p class="text-sm font-medium">Tuning your deck…</p>
+      <!-- Card-shaped skeleton while initializing, switching/tuning, or refilling an empty stack -->
+      <div v-if="showSkeleton" class="relative h-full w-full">
+        <!-- Back stack silhouettes -->
+        <div
+          class="absolute inset-0 translate-y-5 scale-[0.91] rotate-[1.5deg] rounded-[28px] border border-white/[0.06] bg-zinc-900/40"
+        />
+        <div
+          class="absolute inset-0 translate-y-2.5 scale-[0.955] -rotate-[1.5deg] rounded-[28px] border border-white/[0.08] bg-zinc-900/65"
+        />
+        <!-- Front skeleton card -->
+        <div
+          class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[28px] border border-white/10 bg-zinc-900 shadow-2xl shadow-black/70"
+        >
+          <div
+            class="pointer-events-none absolute inset-0 bg-gradient-to-b from-white/[0.04] via-transparent to-zinc-950/90"
+          />
+          <!-- Top pills skeleton -->
+          <div class="relative z-10 flex items-start justify-between p-4">
+            <div class="flex items-center gap-1.5">
+              <div class="h-6 w-16 animate-pulse rounded-full bg-white/10" />
+              <div class="h-6 w-12 animate-pulse rounded-full bg-white/10" />
+            </div>
+            <div class="h-8 w-8 animate-pulse rounded-full bg-white/10" />
+          </div>
+
+          <!-- Center subtle status pill -->
+          <div class="relative z-10 flex justify-center">
+            <div
+              class="inline-flex items-center gap-2 rounded-full border border-amber-400/20 bg-zinc-950/70 px-3.5 py-1.5 text-xs font-medium text-amber-200/90 backdrop-blur-md"
+            >
+              <Sparkles class="h-3.5 w-3.5 animate-pulse text-amber-400" />
+              <span>{{ loadingLabel }}</span>
+            </div>
+          </div>
+
+          <!-- Bottom metadata skeleton -->
+          <div class="relative z-10 space-y-3 p-5">
+            <div class="h-6 w-36 animate-pulse rounded-full bg-amber-400/10" />
+            <div class="space-y-2">
+              <div class="h-7 w-3/4 animate-pulse rounded-lg bg-white/12" />
+              <div class="flex items-center gap-2">
+                <div class="h-3.5 w-10 animate-pulse rounded bg-white/10" />
+                <div class="h-3.5 w-14 animate-pulse rounded bg-white/10" />
+                <div class="h-3.5 w-8 animate-pulse rounded bg-white/10" />
+              </div>
+            </div>
+            <div class="flex gap-1.5">
+              <div class="h-5 w-16 animate-pulse rounded-full bg-white/10" />
+              <div class="h-5 w-20 animate-pulse rounded-full bg-white/10" />
+              <div class="h-5 w-14 animate-pulse rounded-full bg-white/10" />
+            </div>
+            <div class="space-y-1.5 pt-0.5">
+              <div class="h-3 w-full animate-pulse rounded bg-white/8" />
+              <div class="h-3 w-5/6 animate-pulse rounded bg-white/8" />
+              <div class="h-3 w-2/3 animate-pulse rounded bg-white/8" />
+            </div>
+          </div>
         </div>
       </div>
 
       <template v-else-if="visibleCards.length > 0">
+        <!-- Non-intrusive top-up indicator while cards are on screen -->
+        <div
+          v-if="loadingMore"
+          class="pointer-events-none absolute left-1/2 top-3 z-30 -translate-x-1/2"
+        >
+          <div
+            class="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-zinc-950/75 px-2.5 py-1 text-[10px] font-medium text-amber-200/90 shadow-lg backdrop-blur-md"
+          >
+            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+            <span>Finding more…</span>
+          </div>
+        </div>
+
         <AnimatePresence>
           <SwipeCard
             v-for="(item, idx) in [...visibleCards].reverse()"
@@ -89,6 +171,28 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
           />
         </AnimatePresence>
       </template>
+
+      <div
+        v-else-if="hasMorePages"
+        class="flex h-full w-full flex-col items-center justify-center rounded-[28px] border border-dashed border-amber-400/20 bg-zinc-900/40 px-6 text-center"
+      >
+        <div
+          class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-300"
+        >
+          <Sparkles class="h-7 w-7" />
+        </div>
+        <h3 class="text-lg font-semibold text-white">No matches in this batch</h3>
+        <p class="mt-1.5 text-sm text-zinc-400">
+          There are more pages left to search for this filter.
+        </p>
+        <button
+          type="button"
+          class="mt-5 rounded-xl bg-amber-400/15 px-4 py-2.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-400/25 active:scale-95"
+          @click="emit('loadMore')"
+        >
+          Keep digging
+        </button>
+      </div>
 
       <div
         v-else
