@@ -124,7 +124,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
       class="mt-10 flex flex-col items-center rounded-3xl border border-white/10 bg-zinc-900/70 px-6 py-10 text-center"
     >
       <div
-        class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500/20 to-violet-500/20 text-rose-300"
+        class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-400/20 to-rose-500/15 text-amber-300"
       >
         <Lock class="h-6 w-6" />
       </div>
@@ -139,11 +139,11 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
       <div class="mt-6 w-full max-w-[240px]">
         <div class="mb-1.5 flex items-center justify-between text-[11px] font-medium text-zinc-400">
           <span>{{ swipeCount }} / {{ UNLOCK_THRESHOLD }} swipes</span>
-          <span class="text-rose-300">{{ progressPct }}%</span>
+          <span class="text-amber-300">{{ progressPct }}%</span>
         </div>
         <div class="h-2 overflow-hidden rounded-full bg-zinc-800">
           <div
-            class="h-full rounded-full bg-gradient-to-r from-rose-500 to-violet-500 transition-all duration-300"
+            class="h-full rounded-full bg-gradient-to-r from-amber-300 to-amber-500 transition-all duration-300"
             :style="{ width: `${progressPct}%` }"
           />
         </div>
@@ -151,7 +151,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
 
       <button
         type="button"
-        class="mt-6 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-500 to-violet-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-rose-500/20 transition hover:brightness-110 active:scale-95"
+        class="mt-6 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:brightness-110 active:scale-95"
         @click="emit('goDiscover')"
       >
         <Flame class="h-4 w-4" />
@@ -164,7 +164,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
       <!-- Intro -->
       <div class="flex items-end justify-between">
         <div>
-          <p class="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-rose-400">
+          <p class="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-amber-400">
             <Sparkles class="h-3.5 w-3.5" />
             {{
               activeProfile.type === 'shared'
@@ -241,7 +241,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
               :class="
                 item.matchPartnerCount && item.matchPartnerCount > 0
                   ? 'text-emerald-300'
-                  : 'text-rose-300'
+                  : 'text-amber-300'
               "
             >
               <Users
@@ -286,7 +286,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
         class="space-y-2.5"
       >
         <h3 class="text-sm font-bold text-white">
-          Because you like <span class="text-rose-400">{{ shelf.genre }}</span>
+          Because you like <span class="text-amber-400">{{ shelf.genre }}</span>
         </h3>
         <div class="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
           <button
@@ -311,7 +311,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
                 class="h-full w-full object-cover"
               />
               <span
-                class="absolute left-1.5 top-1.5 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-bold text-rose-300 backdrop-blur-md"
+                class="absolute left-1.5 top-1.5 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 backdrop-blur-md"
               >
                 {{ matchPercent(item) }}%
               </span>
@@ -380,7 +380,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
         @click="emit('loadMore')"
       >
         <Loader2 v-if="loadingMore" class="h-4 w-4 animate-spin" />
-        <Sparkles v-else class="h-4 w-4 text-rose-400" />
+        <Sparkles v-else class="h-4 w-4 text-amber-400" />
         {{ loadingMore ? 'Finding more titles…' : 'Load more recommendations' }}
       </button>
     </div>
@@ -423,7 +423,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
           </button>
           <div class="absolute bottom-3 left-5 right-5 flex items-end justify-between gap-2">
             <div>
-              <span class="rounded-full bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-200 backdrop-blur-md">
+              <span class="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 backdrop-blur-md">
                 {{ matchPercent(selected) }}% match
               </span>
               <h3 class="mt-1 text-xl font-bold leading-tight text-white">
@@ -445,7 +445,7 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
             <span>·</span>
             <span>{{ selected.release_year }}</span>
             <span>·</span>
-            <span class="text-rose-300">{{ selected.reason }}</span>
+            <span class="text-amber-300">{{ selected.reason }}</span>
           </div>
 
           <p class="text-sm leading-relaxed text-zinc-200">

@@ -113,7 +113,7 @@ async function copyCode(code: string) {
     >
       <div class="flex items-center justify-between">
         <div>
-          <p class="text-[11px] font-semibold uppercase tracking-wider text-rose-400">
+          <p class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
             Active Taste Engine
           </p>
           <h3 class="mt-0.5 text-lg font-bold text-white">
@@ -139,7 +139,7 @@ async function copyCode(code: string) {
           </div>
           <div class="h-1.5 overflow-hidden rounded-full bg-zinc-800">
             <div
-              class="h-full rounded-full bg-gradient-to-r from-rose-500 to-violet-500 transition-all duration-300"
+              class="h-full rounded-full bg-gradient-to-r from-amber-300 to-amber-500 transition-all duration-300"
               :style="{ width: `${Math.min(100, (g.score / maxGenreScore) * 100)}%` }"
             />
           </div>
@@ -149,7 +149,7 @@ async function copyCode(code: string) {
         v-else
         class="mt-3 flex items-center gap-2 text-xs text-zinc-400"
       >
-        <Sparkles class="h-3.5 w-3.5 text-rose-400" />
+        <Sparkles class="h-3.5 w-3.5 text-amber-400" />
         Swipe a few titles in this profile to unlock your top genres &amp; vibes.
       </p>
 
@@ -161,7 +161,7 @@ async function copyCode(code: string) {
           <span
             v-for="p in topPeople"
             :key="p.label"
-            class="rounded-full border border-violet-400/20 bg-violet-500/10 px-2.5 py-0.5 text-[11px] text-violet-200"
+            class="rounded-full border border-amber-400/25 bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-200"
           >
             {{ p.label }}
           </span>
@@ -192,7 +192,7 @@ async function copyCode(code: string) {
         class="flex w-full items-center justify-between rounded-2xl border p-3.5 text-left transition"
         :class="
           profile.id === activeProfileId
-            ? 'border-rose-500/40 bg-rose-500/10'
+            ? 'border-amber-400/40 bg-amber-500/10'
             : 'border-white/10 bg-zinc-900/60 hover:bg-zinc-900'
         "
         @click="emit('select', profile.id)"
@@ -202,7 +202,7 @@ async function copyCode(code: string) {
             class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
             :class="
               profile.type === 'personal'
-                ? 'bg-violet-500/20 text-violet-300'
+                ? 'bg-amber-500/20 text-amber-300'
                 : 'bg-emerald-500/20 text-emerald-300'
             "
           >
@@ -218,7 +218,7 @@ async function copyCode(code: string) {
                 class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
                 :class="
                   profile.type === 'personal'
-                    ? 'bg-violet-500/15 text-violet-300'
+                    ? 'bg-amber-500/15 text-amber-300'
                     : 'bg-emerald-500/15 text-emerald-300'
                 "
               >
@@ -307,12 +307,12 @@ async function copyCode(code: string) {
           type="text"
           maxlength="12"
           placeholder="Enter invite code"
-          class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-2.5 font-mono text-sm uppercase text-white placeholder-zinc-500 outline-none focus:border-violet-500/50"
+          class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-2.5 font-mono text-sm uppercase text-white placeholder-zinc-500 outline-none focus:border-amber-400/50"
         />
         <button
           type="submit"
           :disabled="joining || !inviteInput.trim()"
-          class="flex shrink-0 items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2.5 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-40"
+          class="flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
         >
           <Loader2 v-if="joining" class="h-4 w-4 animate-spin" />
           <KeyRound v-else class="h-4 w-4" />

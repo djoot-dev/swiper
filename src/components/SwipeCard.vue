@@ -212,7 +212,7 @@ const animateState = computed(() => {
           <span
             class="inline-flex items-center gap-1 rounded-full bg-black/50 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-zinc-100 backdrop-blur-md"
           >
-            <Tv v-if="item.media_type === 'tv'" class="h-3 w-3 text-violet-300" />
+            <Tv v-if="item.media_type === 'tv'" class="h-3 w-3 text-amber-300" />
             <Film v-else class="h-3 w-3 text-rose-300" />
             {{ item.media_type === 'tv' ? 'Series' : 'Movie' }}
           </span>
@@ -251,7 +251,7 @@ const animateState = computed(() => {
               v-if="item.matchPartnerCount && item.matchPartnerCount > 0"
               class="h-3 w-3"
             />
-            <Sparkles v-else class="h-3 w-3 text-rose-300" />
+            <Sparkles v-else class="h-3 w-3 text-amber-300" />
             {{ item.reason }}
           </span>
         </div>
@@ -302,7 +302,7 @@ const animateState = computed(() => {
         <div class="space-y-4 overflow-y-auto no-scrollbar">
           <div class="flex items-start justify-between gap-3">
             <div>
-              <p class="text-[11px] font-semibold uppercase tracking-wider text-rose-400">
+              <p class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
                 {{ item.media_type === 'tv' ? 'TV Series' : 'Movie' }} ·
                 {{ item.release_year }}
               </p>

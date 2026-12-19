@@ -643,7 +643,7 @@ onUnmounted(() => unsubscribeRealtime())
 
 <template>
   <div v-if="!authReady" class="flex h-full items-center justify-center bg-zinc-950">
-    <Flame class="h-8 w-8 animate-pulse text-rose-500" />
+    <Flame class="h-8 w-8 animate-pulse text-amber-400" />
   </div>
 
   <AuthView v-else-if="!session" @authenticated="loadProfiles" />
@@ -664,7 +664,7 @@ onUnmounted(() => unsubscribeRealtime())
             v-if="activeProfile?.type === 'shared'"
             class="h-3.5 w-3.5 text-emerald-400"
           />
-          <User v-else class="h-3.5 w-3.5 text-violet-400" />
+          <User v-else class="h-3.5 w-3.5 text-amber-400" />
           <span class="max-w-[120px] truncate">{{
             activeProfile?.name ?? 'Profile'
           }}</span>
@@ -692,13 +692,13 @@ onUnmounted(() => unsubscribeRealtime())
               v-if="p.type === 'shared'"
               class="h-3.5 w-3.5 shrink-0 text-emerald-400"
             />
-            <User v-else class="h-3.5 w-3.5 shrink-0 text-violet-400" />
+            <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
             <span class="truncate">{{ p.name }}</span>
           </button>
           <div class="my-1 border-t border-white/10" />
           <button
             type="button"
-            class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-rose-300 transition hover:bg-white/5"
+            class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-amber-300 transition hover:bg-white/5"
             @click="showSwitcher = false; activeTab = 'profiles'"
           >
             Manage or join spaces…
@@ -818,7 +818,7 @@ onUnmounted(() => unsubscribeRealtime())
         type="button"
         class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
         :class="
-          activeTab === 'discover' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+          activeTab === 'discover' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'discover'"
       >
@@ -830,7 +830,7 @@ onUnmounted(() => unsubscribeRealtime())
         type="button"
         class="relative flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
         :class="
-          activeTab === 'picks' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+          activeTab === 'picks' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'picks'"
       >
@@ -842,7 +842,7 @@ onUnmounted(() => unsubscribeRealtime())
         type="button"
         class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
         :class="
-          activeTab === 'library' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+          activeTab === 'library' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'library'"
       >
@@ -854,7 +854,7 @@ onUnmounted(() => unsubscribeRealtime())
         type="button"
         class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
         :class="
-          activeTab === 'profiles' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+          activeTab === 'profiles' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'profiles'"
       >

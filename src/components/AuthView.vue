@@ -59,10 +59,10 @@ async function submit() {
   >
     <!-- Ambient glow -->
     <div
-      class="pointer-events-none absolute -top-24 left-1/2 h-80 w-80 -translate-x-1/2 rounded-full bg-rose-600/20 blur-3xl"
+      class="pointer-events-none absolute -top-24 left-1/2 h-80 w-80 -translate-x-1/2 rounded-full bg-amber-500/15 blur-3xl"
     />
     <div
-      class="pointer-events-none absolute -bottom-24 right-0 h-72 w-72 rounded-full bg-violet-600/20 blur-3xl"
+      class="pointer-events-none absolute -bottom-24 right-0 h-72 w-72 rounded-full bg-rose-600/12 blur-3xl"
     />
 
     <motion.div
@@ -132,7 +132,7 @@ async function submit() {
               autocomplete="email"
               required
               placeholder="you@example.com"
-              class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/20"
+              class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-amber-400/60 focus:ring-2 focus:ring-amber-400/20"
             />
           </div>
 
@@ -150,7 +150,7 @@ async function submit() {
               required
               minlength="6"
               placeholder="••••••••"
-              class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-rose-500/60 focus:ring-2 focus:ring-rose-500/20"
+              class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-amber-400/60 focus:ring-2 focus:ring-amber-400/20"
             />
           </div>
 
@@ -171,7 +171,7 @@ async function submit() {
           <button
             type="submit"
             :disabled="loading"
-            class="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-rose-500 to-violet-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-rose-500/20 transition hover:brightness-110 active:scale-[0.98] disabled:opacity-60"
+            class="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-4 py-3 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:brightness-110 active:scale-[0.98] disabled:opacity-60"
           >
             <Loader2 v-if="loading" class="h-4 w-4 animate-spin" />
             <template v-else>
@@ -185,7 +185,7 @@ async function submit() {
       <div
         class="mt-6 flex items-center justify-center gap-2 text-xs text-zinc-500"
       >
-        <Sparkles class="h-3.5 w-3.5 text-rose-400" />
+        <Sparkles class="h-3.5 w-3.5 text-amber-400" />
         <span>Personal taste stays private · Shared spaces sync live</span>
       </div>
     </motion.div>

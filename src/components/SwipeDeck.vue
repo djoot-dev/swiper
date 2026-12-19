@@ -72,7 +72,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
         class="flex h-full w-full items-center justify-center rounded-[28px] border border-white/10 bg-zinc-900/60"
       >
         <div class="flex flex-col items-center gap-3 text-zinc-400">
-          <Sparkles class="h-7 w-7 animate-pulse text-rose-400" />
+          <Sparkles class="h-7 w-7 animate-pulse text-amber-400" />
           <p class="text-sm font-medium">Tuning your deck…</p>
         </div>
       </div>
@@ -95,7 +95,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
         class="flex h-full w-full flex-col items-center justify-center rounded-[28px] border border-dashed border-white/15 bg-zinc-900/40 px-6 text-center"
       >
         <div
-          class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-white/5 text-rose-400"
+          class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-300"
         >
           <Sparkles class="h-7 w-7" />
         </div>
