@@ -721,24 +721,24 @@ onUnmounted(() => unsubscribeRealtime())
   <div v-else class="flex h-full flex-col overflow-hidden bg-zinc-950">
     <!-- Header -->
     <header
-      class="relative z-30 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-zinc-950/90 px-4 pb-2.5 backdrop-blur-md pt-safe"
+      class="relative z-30 flex items-center justify-between gap-1.5 border-b border-white/[0.06] bg-zinc-950/90 px-3 pb-2.5 backdrop-blur-md pt-safe sm:gap-2 sm:px-4"
     >
       <!-- Profile Switcher Pill -->
-      <div class="relative">
+      <div class="relative min-w-0">
         <button
           type="button"
-          class="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-3 text-xs font-semibold text-white transition hover:bg-zinc-800"
+          class="flex items-center gap-1.5 rounded-full border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-2.5 text-xs font-semibold text-white transition hover:bg-zinc-800"
           @click="showSwitcher = !showSwitcher"
         >
           <Users
             v-if="activeProfile?.type === 'shared'"
-            class="h-3.5 w-3.5 text-emerald-400"
+            class="h-3.5 w-3.5 shrink-0 text-emerald-400"
           />
-          <User v-else class="h-3.5 w-3.5 text-amber-400" />
-          <span class="max-w-[120px] truncate">{{
+          <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span class="max-w-[96px] truncate sm:max-w-[130px]">{{
             activeProfile?.name ?? 'Profile'
           }}</span>
-          <ChevronDown class="h-3.5 w-3.5 text-zinc-400" />
+          <ChevronDown class="h-3.5 w-3.5 shrink-0 text-zinc-400" />
         </button>
 
         <!-- Dropdown -->
@@ -779,15 +779,15 @@ onUnmounted(() => unsubscribeRealtime())
       <!-- Movies | Series | Both Toggle + Vibes -->
       <div
         v-if="activeTab === 'discover' || activeTab === 'picks'"
-        class="flex items-center gap-1.5"
+        class="flex shrink-0 items-center gap-1.5"
       >
         <button
           type="button"
-          class="flex h-8 w-8 items-center justify-center rounded-full border transition"
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition"
           :class="
             boostedGenres.length > 0
-              ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
-              : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              ? 'border-amber-400/50 bg-amber-400/20 text-amber-300'
+              : 'border-white/15 bg-zinc-900 text-zinc-200 hover:bg-zinc-800'
           "
           title="Tune genres & vibes"
           aria-label="Tune genres and vibes"
@@ -797,11 +797,11 @@ onUnmounted(() => unsubscribeRealtime())
         </button>
 
         <div
-          class="flex items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
+          class="flex shrink-0 items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
         >
           <button
             type="button"
-            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
             :class="
               mediaFilter === 'both'
                 ? 'bg-white text-zinc-950'
@@ -809,12 +809,12 @@ onUnmounted(() => unsubscribeRealtime())
             "
             @click="mediaFilter = 'both'"
           >
-            <Layers class="h-3 w-3" />
+            <Layers class="hidden h-3 w-3 sm:block" />
             All
           </button>
           <button
             type="button"
-            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
             :class="
               mediaFilter === 'movie'
                 ? 'bg-white text-zinc-950'
@@ -822,12 +822,12 @@ onUnmounted(() => unsubscribeRealtime())
             "
             @click="mediaFilter = 'movie'"
           >
-            <Film class="h-3 w-3" />
+            <Film class="hidden h-3 w-3 sm:block" />
             Film
           </button>
           <button
             type="button"
-            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
             :class="
               mediaFilter === 'tv'
                 ? 'bg-white text-zinc-950'
@@ -835,7 +835,7 @@ onUnmounted(() => unsubscribeRealtime())
             "
             @click="mediaFilter = 'tv'"
           >
-            <Tv class="h-3 w-3" />
+            <Tv class="hidden h-3 w-3 sm:block" />
             TV
           </button>
         </div>
