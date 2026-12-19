@@ -216,7 +216,7 @@ async function copyCode(code: string) {
     <!-- Profiles list -->
     <section class="space-y-2.5">
       <h3 class="px-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-        Your Profiles (Isolated)
+        Your Profile &amp; Shared Spaces
       </h3>
 
       <button
@@ -266,7 +266,7 @@ async function copyCode(code: string) {
               Invite: {{ profile.invite_code }}
             </p>
             <p v-else class="mt-0.5 text-[11px] text-zinc-400">
-              Only visible to you
+              Your single taste profile · powers all spaces
             </p>
           </div>
         </div>

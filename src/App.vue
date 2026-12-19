@@ -76,6 +76,10 @@ const activeProfile = computed(
   () => profiles.value.find((p) => p.id === activeProfileId.value) ?? null
 )
 
+const personalProfile = computed(
+  () => profiles.value.find((p) => p.type === 'personal') ?? null
+)
+
 const mySwipes = computed(() =>
   allSwipes.value.filter((s) => s.user_id === currentUserId.value)
 )
@@ -149,14 +153,15 @@ async function applyVibeBoost(selected: string[]) {
   showVibePicker.value = false
 
   const profile = activeProfile.value
+  const targetId = personalProfile.value?.id ?? profile?.id
   const uid = currentUserId.value
-  if (profile && uid) {
+  if (profile && targetId && uid) {
     localStorage.setItem(`swiper:boosted:${profile.id}`, JSON.stringify(selected))
 
     if (selected.length > 0) {
       const base =
         memberWeights.value.find((w) => w.user_id === uid) ??
-        emptyWeights(profile.id, uid)
+        emptyWeights(targetId, uid)
       const nextGenres = { ...base.genres }
       for (const g of selected) {
         if (g === 'Rom-Com') {
@@ -166,14 +171,14 @@ async function applyVibeBoost(selected: string[]) {
           nextGenres[g] = Math.max(nextGenres[g] ?? 0, 3.0)
         }
       }
-      const nextWeights: TasteWeights = { ...base, genres: nextGenres }
+      const nextWeights: TasteWeights = { ...base, profile_id: targetId, genres: nextGenres }
       const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
       if (wIdx >= 0) memberWeights.value[wIdx] = nextWeights
       else memberWeights.value.push(nextWeights)
 
       await supabase.from('taste_weights').upsert(
         {
-          profile_id: profile.id,
+          profile_id: targetId,
           user_id: uid,
           genres: nextWeights.genres,
           keywords: nextWeights.keywords,
@@ -344,24 +349,26 @@ function unsubscribeRealtime() {
   }
 }
 
-function subscribeRealtime(profileId: string) {
+function subscribeRealtime() {
   unsubscribeRealtime()
   if (activeProfile.value?.type !== 'shared') return
 
+  const memberIds = new Set(members.value.map((m) => m.user_id))
+
   realtimeChannel = supabase
-    .channel(`swipes:${profileId}`)
+    .channel(`live-lens:${activeProfile.value.id}`)
     .on(
       'postgres_changes',
       {
         event: '*',
         schema: 'public',
         table: 'swipes',
-        filter: `profile_id=eq.${profileId}`,
       },
       async (payload) => {
         const row = payload.new as SwipeRecord | undefined
         if (!row || !row.id) return
         if (row.user_id === currentUserId.value) return
+        if (!memberIds.has(row.user_id)) return
 
         const idx = allSwipes.value.findIndex((s) => s.id === row.id)
         if (idx >= 0) {
@@ -403,35 +410,72 @@ async function loadProfileData(profileId: string) {
     boostedGenres.value = []
   }
 
-  const [membersRes, swipesRes, weightsRes] = await Promise.all([
-    supabase
+  const targetProfile = profiles.value.find((p) => p.id === profileId)
+  const myPersonalId = personalProfile.value?.id ?? profileId
+
+  if (targetProfile?.type === 'shared') {
+    const membersRes = await supabase
       .from('profile_members')
       .select('*')
-      .eq('profile_id', profileId),
-    supabase
-      .from('swipes')
-      .select('*')
       .eq('profile_id', profileId)
-      .order('updated_at', { ascending: false }),
-    supabase
-      .from('taste_weights')
-      .select('*')
-      .eq('profile_id', profileId),
-  ])
 
-  members.value = (membersRes.data ?? []) as ProfileMember[]
-  allSwipes.value = (swipesRes.data ?? []) as SwipeRecord[]
-  memberWeights.value = (weightsRes.data ?? []).map((w) =>
-    normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
-  )
+    members.value = (membersRes.data ?? []) as ProfileMember[]
+    const memberUserIds = members.value.map((m) => m.user_id)
+    if (!memberUserIds.includes(currentUserId.value)) {
+      memberUserIds.push(currentUserId.value)
+    }
 
-  subscribeRealtime(profileId)
+    // Live-Lens: read personal swipes & taste_weights of every member in this shared space
+    const [swipesRes, weightsRes] = await Promise.all([
+      supabase
+        .from('swipes')
+        .select('id, profile_id, user_id, media_type, tmdb_id, action, media_snapshot, created_at, updated_at, profiles!inner(type)')
+        .eq('profiles.type', 'personal')
+        .in('user_id', memberUserIds)
+        .order('updated_at', { ascending: false }),
+      supabase
+        .from('taste_weights')
+        .select('profile_id, user_id, genres, keywords, decades, people, languages, updated_at, profiles!inner(type)')
+        .eq('profiles.type', 'personal')
+        .in('user_id', memberUserIds),
+    ])
+
+    allSwipes.value = (swipesRes.data ?? []) as unknown as SwipeRecord[]
+    memberWeights.value = (weightsRes.data ?? []).map((w) =>
+      normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
+    )
+  } else {
+    const [membersRes, swipesRes, weightsRes] = await Promise.all([
+      supabase
+        .from('profile_members')
+        .select('*')
+        .eq('profile_id', myPersonalId),
+      supabase
+        .from('swipes')
+        .select('*')
+        .eq('profile_id', myPersonalId)
+        .order('updated_at', { ascending: false }),
+      supabase
+        .from('taste_weights')
+        .select('*')
+        .eq('profile_id', myPersonalId),
+    ])
+
+    members.value = (membersRes.data ?? []) as ProfileMember[]
+    allSwipes.value = (swipesRes.data ?? []) as SwipeRecord[]
+    memberWeights.value = (weightsRes.data ?? []).map((w) =>
+      normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
+    )
+  }
+
+  subscribeRealtime()
 }
 
 async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
   const profile = activeProfile.value
+  const targetId = personalProfile.value?.id
   const uid = currentUserId.value
-  if (!profile || !uid) return
+  if (!profile || !targetId || !uid) return
 
   const snapshot: MediaItem = {
     tmdb_id: item.tmdb_id,
@@ -442,6 +486,8 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
     backdrop_path: item.backdrop_path,
     genres: item.genres,
     keywords: item.keywords,
+    cast: item.cast,
+    directors: item.directors,
     release_year: item.release_year,
     runtime: item.runtime,
     vote_average: item.vote_average,
@@ -455,7 +501,7 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
   const now = new Date().toISOString()
   const optimistic: SwipeRecord = {
     id: `temp-${Date.now()}`,
-    profile_id: profile.id,
+    profile_id: targetId,
     user_id: uid,
     media_type: item.media_type,
     tmdb_id: item.tmdb_id,
@@ -467,7 +513,7 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
   allSwipes.value = [optimistic, ...allSwipes.value]
   undoStack.value.push({ item: snapshot })
 
-  // Check if this triggers a match in a shared profile
+  // Check if this triggers a match in a shared space
   if (
     profile.type === 'shared' &&
     (action === 'like' || action === 'watchlist')
@@ -492,10 +538,10 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
     }
   }
 
-  // Update taste weights optimistically
+  // Update taste weights optimistically (always on user's single personal profile)
   const baseWeights =
     memberWeights.value.find((w) => w.user_id === uid) ??
-    emptyWeights(profile.id, uid)
+    emptyWeights(targetId, uid)
   const nextWeights = applySwipeToWeights(baseWeights, snapshot, action)
   const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
   if (wIdx >= 0) {
@@ -504,12 +550,12 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
     memberWeights.value.push(nextWeights)
   }
 
-  // Persist swipe + weights
+  // Persist swipe + weights to personal profile (single source of truth)
   const { data: saved } = await supabase
     .from('swipes')
     .upsert(
       {
-        profile_id: profile.id,
+        profile_id: targetId,
         user_id: uid,
         media_type: item.media_type,
         tmdb_id: item.tmdb_id,
@@ -529,7 +575,7 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
 
   await supabase.from('taste_weights').upsert(
     {
-      profile_id: profile.id,
+      profile_id: targetId,
       user_id: uid,
       genres: nextWeights.genres,
       keywords: nextWeights.keywords,
@@ -547,9 +593,9 @@ async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
 
 async function handleUndo() {
   const last = undoStack.value.pop()
-  const profile = activeProfile.value
+  const targetId = personalProfile.value?.id
   const uid = currentUserId.value
-  if (!last || !profile || !uid) return
+  if (!last || !targetId || !uid) return
 
   allSwipes.value = allSwipes.value.filter(
     (s) =>
@@ -563,14 +609,14 @@ async function handleUndo() {
   await supabase
     .from('swipes')
     .delete()
-    .eq('profile_id', profile.id)
+    .eq('profile_id', targetId)
     .eq('user_id', uid)
     .eq('media_type', last.item.media_type)
     .eq('tmdb_id', last.item.tmdb_id)
 
-  // Rebuild weights from remaining swipes
+  // Rebuild weights from remaining personal swipes
   const rebuilt = rebuildWeightsFromSwipes(
-    profile.id,
+    targetId,
     uid,
     mySwipes.value
   )
@@ -583,7 +629,7 @@ async function handleUndo() {
 
   await supabase.from('taste_weights').upsert(
     {
-      profile_id: profile.id,
+      profile_id: targetId,
       user_id: uid,
       genres: rebuilt.genres,
       keywords: rebuilt.keywords,
@@ -597,9 +643,9 @@ async function handleUndo() {
 }
 
 async function handleResetSkips() {
-  const profile = activeProfile.value
+  const targetId = personalProfile.value?.id
   const uid = currentUserId.value
-  if (!profile || !uid) return
+  if (!targetId || !uid) return
 
   allSwipes.value = allSwipes.value.filter(
     (s) => !(s.user_id === uid && s.action === 'skip')
@@ -607,25 +653,25 @@ async function handleResetSkips() {
   await supabase
     .from('swipes')
     .delete()
-    .eq('profile_id', profile.id)
+    .eq('profile_id', targetId)
     .eq('user_id', uid)
     .eq('action', 'skip')
 }
 
 async function handleRemoveSwipe(swipe: SwipeRecord) {
-  const profile = activeProfile.value
+  const targetId = personalProfile.value?.id
   const uid = currentUserId.value
-  if (!profile || !uid) return
+  if (!targetId || !uid) return
 
   allSwipes.value = allSwipes.value.filter((s) => s.id !== swipe.id)
   await supabase.from('swipes').delete().eq('id', swipe.id)
 
-  const rebuilt = rebuildWeightsFromSwipes(profile.id, uid, mySwipes.value)
+  const rebuilt = rebuildWeightsFromSwipes(targetId, uid, mySwipes.value)
   const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
   if (wIdx >= 0) memberWeights.value[wIdx] = rebuilt
   await supabase.from('taste_weights').upsert(
     {
-      profile_id: profile.id,
+      profile_id: targetId,
       user_id: uid,
       genres: rebuilt.genres,
       keywords: rebuilt.keywords,
