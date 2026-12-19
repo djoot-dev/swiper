@@ -399,6 +399,50 @@ function subscribeRealtime() {
     .subscribe()
 }
 
+async function fetchAllSwipesForShared(memberUserIds: string[]): Promise<SwipeRecord[]> {
+  const pageSize = 1000
+  const all: SwipeRecord[] = []
+  let from = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('swipes')
+      .select('id, profile_id, user_id, media_type, tmdb_id, action, media_snapshot, created_at, updated_at')
+      .in('user_id', memberUserIds)
+      .order('updated_at', { ascending: false })
+      .range(from, from + pageSize - 1)
+
+    if (error || !data || data.length === 0) break
+    all.push(...(data as SwipeRecord[]))
+    if (data.length < pageSize) break
+    from += pageSize
+  }
+
+  return all
+}
+
+async function fetchAllSwipesForPersonal(profileId: string): Promise<SwipeRecord[]> {
+  const pageSize = 1000
+  const all: SwipeRecord[] = []
+  let from = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('swipes')
+      .select('*')
+      .eq('profile_id', profileId)
+      .order('updated_at', { ascending: false })
+      .range(from, from + pageSize - 1)
+
+    if (error || !data || data.length === 0) break
+    all.push(...(data as SwipeRecord[]))
+    if (data.length < pageSize) break
+    from += pageSize
+  }
+
+  return all
+}
+
 async function loadProfileData(profileId: string) {
   if (!profileId || !session.value) return
   undoStack.value = []
@@ -425,36 +469,27 @@ async function loadProfileData(profileId: string) {
       memberUserIds.push(currentUserId.value)
     }
 
-    // Live-Lens: read personal swipes & taste_weights of every member in this shared space
-    const [swipesRes, weightsRes] = await Promise.all([
-      supabase
-        .from('swipes')
-        .select('id, profile_id, user_id, media_type, tmdb_id, action, media_snapshot, created_at, updated_at, profiles!inner(type)')
-        .eq('profiles.type', 'personal')
-        .in('user_id', memberUserIds)
-        .order('updated_at', { ascending: false }),
+    // Live-Lens: RLS already restricts visible rows to personal profiles of co-members.
+    // Do NOT inner-join profiles here because profiles RLS hides co-members' personal profile rows.
+    const [swipesList, weightsRes] = await Promise.all([
+      fetchAllSwipesForShared(memberUserIds),
       supabase
         .from('taste_weights')
-        .select('profile_id, user_id, genres, keywords, decades, people, languages, updated_at, profiles!inner(type)')
-        .eq('profiles.type', 'personal')
+        .select('profile_id, user_id, genres, keywords, decades, people, languages, updated_at')
         .in('user_id', memberUserIds),
     ])
 
-    allSwipes.value = (swipesRes.data ?? []) as unknown as SwipeRecord[]
+    allSwipes.value = swipesList
     memberWeights.value = (weightsRes.data ?? []).map((w) =>
       normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
     )
   } else {
-    const [membersRes, swipesRes, weightsRes] = await Promise.all([
+    const [membersRes, swipesList, weightsRes] = await Promise.all([
       supabase
         .from('profile_members')
         .select('*')
         .eq('profile_id', myPersonalId),
-      supabase
-        .from('swipes')
-        .select('*')
-        .eq('profile_id', myPersonalId)
-        .order('updated_at', { ascending: false }),
+      fetchAllSwipesForPersonal(myPersonalId),
       supabase
         .from('taste_weights')
         .select('*')
@@ -462,7 +497,7 @@ async function loadProfileData(profileId: string) {
     ])
 
     members.value = (membersRes.data ?? []) as ProfileMember[]
-    allSwipes.value = (swipesRes.data ?? []) as SwipeRecord[]
+    allSwipes.value = swipesList
     memberWeights.value = (weightsRes.data ?? []).map((w) =>
       normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
     )
