@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { motion } from 'motion-v'
-import { Film, Sparkles, ArrowRight, Loader2 } from 'lucide-vue-next'
+import { Sparkles, ArrowRight, Loader2 } from 'lucide-vue-next'
 import { supabase } from '../lib/supabase'
 
 const emit = defineEmits<{
@@ -73,11 +73,11 @@ async function submit() {
     >
       <!-- Brand -->
       <div class="mb-8 flex flex-col items-center text-center">
-        <div
-          class="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500 to-violet-600 shadow-lg shadow-rose-500/25"
-        >
-          <Film class="h-8 w-8 text-white" />
-        </div>
+        <img
+          src="/icon-192.png"
+          alt="Swiper logo"
+          class="mb-4 h-16 w-16 rounded-2xl border border-amber-400/25 shadow-lg shadow-amber-500/15"
+        />
         <h1 class="text-3xl font-bold tracking-tight text-white">Swiper</h1>
         <p class="mt-2 max-w-[260px] text-sm text-zinc-400">
           Swipe movies &amp; series to build your personal and shared taste
