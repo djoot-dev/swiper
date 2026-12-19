@@ -11,6 +11,7 @@ import {
   Film,
   Tv,
   Layers,
+  SlidersHorizontal,
 } from 'lucide-vue-next'
 import { supabase } from './lib/supabase'
 import { fetchMediaCatalog, enrichMediaBatch } from './lib/tmdb'
@@ -40,6 +41,7 @@ import RecommendationsView from './components/RecommendationsView.vue'
 import WatchlistView from './components/WatchlistView.vue'
 import ProfilesView from './components/ProfilesView.vue'
 import MatchModal from './components/MatchModal.vue'
+import VibePickerModal from './components/VibePickerModal.vue'
 
 const session = ref<Session | null>(null)
 const authReady = ref(false)
@@ -62,6 +64,8 @@ const allSwipes = ref<SwipeRecord[]>([])
 const memberWeights = ref<TasteWeights[]>([])
 const undoStack = ref<Array<{ item: MediaItem; previousAction?: SwipeAction }>>([])
 const matchAlert = ref<MatchAlert | null>(null)
+const showVibePicker = ref(false)
+const boostedGenres = ref<string[]>([])
 
 let realtimeChannel: RealtimeChannel | null = null
 
@@ -122,9 +126,10 @@ const rankedDeck = computed(() =>
 )
 
 function getTasteHints() {
-  const genres = myWeights.value
+  const fromWeights = myWeights.value
     ? topTraits(myWeights.value.genres, 3).map((t) => t.label)
     : []
+  const genres = [...new Set([...boostedGenres.value, ...fromWeights])].slice(0, 4)
   const positive = mySwipes.value.filter(
     (s) => s.action === 'like' || s.action === 'watchlist'
   )
@@ -137,6 +142,65 @@ function getTasteHints() {
     .slice(0, 8)
     .map((s) => s.tmdb_id)
   return { genres, seedMovies, seedTv }
+}
+
+async function applyVibeBoost(selected: string[]) {
+  boostedGenres.value = selected
+  showVibePicker.value = false
+
+  const profile = activeProfile.value
+  const uid = currentUserId.value
+  if (profile && uid) {
+    localStorage.setItem(`swiper:boosted:${profile.id}`, JSON.stringify(selected))
+
+    if (selected.length > 0) {
+      const base =
+        memberWeights.value.find((w) => w.user_id === uid) ??
+        emptyWeights(profile.id, uid)
+      const nextGenres = { ...base.genres }
+      for (const g of selected) {
+        if (g === 'Rom-Com') {
+          nextGenres.Romance = Math.max(nextGenres.Romance ?? 0, 3.0)
+          nextGenres.Comedy = Math.max(nextGenres.Comedy ?? 0, 2.5)
+        } else {
+          nextGenres[g] = Math.max(nextGenres[g] ?? 0, 3.0)
+        }
+      }
+      const nextWeights: TasteWeights = { ...base, genres: nextGenres }
+      const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
+      if (wIdx >= 0) memberWeights.value[wIdx] = nextWeights
+      else memberWeights.value.push(nextWeights)
+
+      await supabase.from('taste_weights').upsert(
+        {
+          profile_id: profile.id,
+          user_id: uid,
+          genres: nextWeights.genres,
+          keywords: nextWeights.keywords,
+          decades: nextWeights.decades,
+          people: nextWeights.people,
+          languages: nextWeights.languages,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'profile_id,user_id' }
+      )
+    }
+  }
+
+  // Immediately pull a fresh page tuned to the selected vibes
+  hasMorePages.value = true
+  loadingDeck.value = true
+  try {
+    const res = await fetchMediaCatalog('both', {
+      page: 1,
+      ...getTasteHints(),
+    })
+    catalogMode.value = res.mode
+    mergeCatalogItems(res.items)
+    void enrichUpcomingCandidates(12)
+  } finally {
+    loadingDeck.value = false
+  }
 }
 
 function mergeCatalogItems(incoming: MediaItem[]): number {
@@ -332,6 +396,12 @@ async function loadProfileData(profileId: string) {
   if (!profileId || !session.value) return
   undoStack.value = []
   localStorage.setItem('swiper:activeProfileId', profileId)
+  try {
+    const savedBoost = localStorage.getItem(`swiper:boosted:${profileId}`)
+    boostedGenres.value = savedBoost ? JSON.parse(savedBoost) : []
+  } catch {
+    boostedGenres.value = []
+  }
 
   const [membersRes, swipesRes, weightsRes] = await Promise.all([
     supabase
@@ -706,50 +776,69 @@ onUnmounted(() => unsubscribeRealtime())
         </div>
       </div>
 
-      <!-- Movies | Series | Both Toggle -->
+      <!-- Movies | Series | Both Toggle + Vibes -->
       <div
         v-if="activeTab === 'discover' || activeTab === 'picks'"
-        class="flex items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
+        class="flex items-center gap-1.5"
       >
         <button
           type="button"
-          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+          class="flex h-8 w-8 items-center justify-center rounded-full border transition"
           :class="
-            mediaFilter === 'both'
-              ? 'bg-white text-zinc-950'
-              : 'text-zinc-400 hover:text-zinc-200'
+            boostedGenres.length > 0
+              ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+              : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
           "
-          @click="mediaFilter = 'both'"
+          title="Tune genres & vibes"
+          aria-label="Tune genres and vibes"
+          @click="showVibePicker = true"
         >
-          <Layers class="h-3 w-3" />
-          All
+          <SlidersHorizontal class="h-3.5 w-3.5" />
         </button>
-        <button
-          type="button"
-          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
-          :class="
-            mediaFilter === 'movie'
-              ? 'bg-white text-zinc-950'
-              : 'text-zinc-400 hover:text-zinc-200'
-          "
-          @click="mediaFilter = 'movie'"
+
+        <div
+          class="flex items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
         >
-          <Film class="h-3 w-3" />
-          Film
-        </button>
-        <button
-          type="button"
-          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
-          :class="
-            mediaFilter === 'tv'
-              ? 'bg-white text-zinc-950'
-              : 'text-zinc-400 hover:text-zinc-200'
-          "
-          @click="mediaFilter = 'tv'"
-        >
-          <Tv class="h-3 w-3" />
-          TV
-        </button>
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            :class="
+              mediaFilter === 'both'
+                ? 'bg-white text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-200'
+            "
+            @click="mediaFilter = 'both'"
+          >
+            <Layers class="h-3 w-3" />
+            All
+          </button>
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            :class="
+              mediaFilter === 'movie'
+                ? 'bg-white text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-200'
+            "
+            @click="mediaFilter = 'movie'"
+          >
+            <Film class="h-3 w-3" />
+            Film
+          </button>
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+            :class="
+              mediaFilter === 'tv'
+                ? 'bg-white text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-200'
+            "
+            @click="mediaFilter = 'tv'"
+          >
+            <Tv class="h-3 w-3" />
+            TV
+          </button>
+        </div>
       </div>
     </header>
 
@@ -862,6 +951,14 @@ onUnmounted(() => unsubscribeRealtime())
         <span>Profiles</span>
       </button>
     </nav>
+
+    <!-- Vibe / Genre Picker Modal -->
+    <VibePickerModal
+      v-if="showVibePicker"
+      :active-genres="boostedGenres"
+      @close="showVibePicker = false"
+      @apply="applyVibeBoost"
+    />
 
     <!-- Realtime Match Modal -->
     <MatchModal

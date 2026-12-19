@@ -26,8 +26,29 @@ const TV_GENRE_TO_ID: Record<string, number> = {
   Action: 10759, Adventure: 10759, "Action & Adventure": 10759, Animation: 16,
   Comedy: 35, Crime: 80, Documentary: 99, Drama: 18, Family: 10751,
   Fantasy: 10765, "Sci-Fi": 10765, "Sci-Fi & Fantasy": 10765, Mystery: 9648,
-  War: 10768, "War & Politics": 10768, Western: 37,
+  Romance: 35, "Rom-Com": 35, War: 10768, "War & Politics": 10768, Western: 37,
 };
+
+// Rotated across pages so cold-start decks stay diverse (rom-coms, comedy, horror, docs, etc.)
+const DIVERSE_MOVIE_BUCKETS = [
+  "10749,35", // Rom-Coms / Chick flicks
+  "35",       // Comedy
+  "27",       // Horror
+  "16",       // Animation
+  "99",       // Documentary
+  "10749",    // Romance
+  "9648",     // Mystery
+  "18",       // Drama
+];
+
+const DIVERSE_TV_BUCKETS = [
+  "35",    // Comedy / Sitcoms
+  "18",    // Drama
+  "16",    // Animation
+  "9648",  // Mystery
+  "99",    // Documentary
+  "80",    // Crime
+];
 
 function normalize(mediaType: "movie" | "tv", raw: Record<string, unknown>) {
   const rawDate = String(raw.release_date ?? raw.first_air_date ?? "");
@@ -139,18 +160,42 @@ async function fetchPool(
     }, readToken, apiKey),
   ];
 
-  const mappedIds = [...new Set(genres.map((g) => genreMap[g]).filter(Boolean))].slice(0, 2);
-  if (mappedIds.length > 0) {
+  const wantsRomCom = genres.includes("Rom-Com");
+  const mappedIds = [...new Set(genres.map((g) => genreMap[g]).filter(Boolean))].slice(0, 3);
+
+  if (mediaType === "movie" && wantsRomCom) {
     tasks.push(
       tmdbList(endpoint, {
-        sort_by: "vote_average.desc",
+        sort_by: "vote_count.desc",
         include_adult: "false",
-        "vote_count.gte": "250",
+        "vote_count.gte": "200",
+        with_genres: "10749,35",
+        page: String(page),
+      }, readToken, apiKey)
+    );
+  } else if (mappedIds.length > 0) {
+    tasks.push(
+      tmdbList(endpoint, {
+        sort_by: "vote_count.desc",
+        include_adult: "false",
+        "vote_count.gte": "180",
         with_genres: mappedIds.join("|"),
         page: String(page),
       }, readToken, apiKey)
     );
   }
+
+  const buckets = mediaType === "movie" ? DIVERSE_MOVIE_BUCKETS : DIVERSE_TV_BUCKETS;
+  const bucket = buckets[(page - 1) % buckets.length];
+  tasks.push(
+    tmdbList(endpoint, {
+      sort_by: "vote_count.desc",
+      include_adult: "false",
+      "vote_count.gte": "150",
+      with_genres: bucket,
+      page: String(Math.max(1, Math.ceil(page / buckets.length))),
+    }, readToken, apiKey)
+  );
 
   if (seedIds.length > 0) {
     const seedId = seedIds[(page - 1) % seedIds.length];
