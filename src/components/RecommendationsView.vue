@@ -131,9 +131,8 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
       <h2 class="text-xl font-bold text-white">Unlock For You</h2>
       <p class="mt-2 max-w-[260px] text-sm text-zinc-400">
         Swipe <strong class="text-white">{{ remainingToUnlock }} more</strong>
-        {{ remainingToUnlock === 1 ? 'title' : 'titles' }} in
-        <strong class="text-white">{{ activeProfile.name }}</strong> to unlock
-        your personalized recommendations grid.
+        {{ remainingToUnlock === 1 ? 'title' : 'titles' }} to unlock your
+        personalized recommendations grid.
       </p>
 
       <div class="mt-6 w-full max-w-[240px]">

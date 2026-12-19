@@ -227,9 +227,9 @@ function kindBadge(kind: MatchKind): { label: string; cls: string } {
             {{ matches.length === 0 ? 'No mutual matches yet' : 'No matches in this filter' }}
           </p>
           <p class="mt-1 text-xs text-zinc-400">
-            Keep swiping in <strong>{{ activeProfile.name }}</strong>. Mutual
-            <strong>Watchlist</strong> and <strong>Like</strong> picks show up
-            here instantly.
+            Keep swiping — mutual <strong>Watchlist</strong> and
+            <strong>Like</strong> picks across everyone's profiles show up here
+            automatically.
           </p>
         </div>
 
@@ -312,7 +312,7 @@ function kindBadge(kind: MatchKind): { label: string; cls: string } {
             {{
               subTab === 'watchlist'
                 ? 'Your watchlist is empty'
-                : 'No likes yet in this profile'
+                : 'No likes yet'
             }}
           </p>
           <p class="mt-1 text-xs text-zinc-400">

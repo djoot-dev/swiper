@@ -237,7 +237,7 @@ export function buildRankedDeck(params: {
       reason =
         partnerLikes > 1
           ? `${partnerLikes} members already liked this`
-          : 'Someone in this space liked this'
+          : 'Partner liked this'
     } else if (matchedPeople.length > 0) {
       const top = matchedPeople[0]
       reason = top.isDirector

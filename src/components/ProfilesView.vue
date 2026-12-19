@@ -184,7 +184,7 @@ async function copyCode(code: string) {
         class="mt-3 flex items-center gap-2 text-xs text-zinc-400"
       >
         <Sparkles class="h-3.5 w-3.5 text-amber-400" />
-        Swipe a few titles in this profile to unlock your top genres &amp; vibes.
+        Swipe a few titles to unlock your top genres &amp; vibes.
       </p>
 
       <div v-if="topPeople.length > 0" class="mt-4">
