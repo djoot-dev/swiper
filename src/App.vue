@@ -1,0 +1,695 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { Session, RealtimeChannel } from '@supabase/supabase-js'
+import {
+  Flame,
+  Bookmark,
+  Users,
+  User,
+  ChevronDown,
+  Film,
+  Tv,
+  Layers,
+} from 'lucide-vue-next'
+import { supabase } from './lib/supabase'
+import { fetchMediaCatalog } from './lib/tmdb'
+import {
+  applySwipeToWeights,
+  buildRankedDeck,
+  emptyWeights,
+  rebuildWeightsFromSwipes,
+} from './lib/recommender'
+import type {
+  AppTab,
+  MatchAlert,
+  MediaFilter,
+  MediaItem,
+  Profile,
+  ProfileMember,
+  ScoredMediaItem,
+  SwipeAction,
+  SwipeRecord,
+  TasteWeights,
+} from './types'
+import AuthView from './components/AuthView.vue'
+import SwipeDeck from './components/SwipeDeck.vue'
+import WatchlistView from './components/WatchlistView.vue'
+import ProfilesView from './components/ProfilesView.vue'
+import MatchModal from './components/MatchModal.vue'
+
+const session = ref<Session | null>(null)
+const authReady = ref(false)
+const activeTab = ref<AppTab>('discover')
+const mediaFilter = ref<MediaFilter>('both')
+
+const profiles = ref<Profile[]>([])
+const activeProfileId = ref<string>('')
+const members = ref<ProfileMember[]>([])
+const showSwitcher = ref(false)
+
+const catalog = ref<MediaItem[]>([])
+const catalogMode = ref<'tmdb' | 'mock'>('mock')
+const loadingDeck = ref(false)
+
+const allSwipes = ref<SwipeRecord[]>([])
+const memberWeights = ref<TasteWeights[]>([])
+const undoStack = ref<Array<{ item: MediaItem; previousAction?: SwipeAction }>>([])
+const matchAlert = ref<MatchAlert | null>(null)
+
+let realtimeChannel: RealtimeChannel | null = null
+
+const currentUserId = computed(() => session.value?.user.id ?? '')
+const userEmail = computed(() => session.value?.user.email ?? '')
+
+const activeProfile = computed(
+  () => profiles.value.find((p) => p.id === activeProfileId.value) ?? null
+)
+
+const mySwipes = computed(() =>
+  allSwipes.value.filter((s) => s.user_id === currentUserId.value)
+)
+
+const myWeights = computed(
+  () =>
+    memberWeights.value.find((w) => w.user_id === currentUserId.value) ??
+    null
+)
+
+const mySwipedKeys = computed(() => {
+  const set = new Set<string>()
+  for (const s of mySwipes.value) {
+    set.add(`${s.media_type}:${s.tmdb_id}`)
+  }
+  return set
+})
+
+const partnerPositiveKeys = computed(() => {
+  const map = new Map<string, number>()
+  for (const s of allSwipes.value) {
+    if (s.user_id === currentUserId.value) continue
+    if (s.action !== 'like' && s.action !== 'watchlist') continue
+    const key = `${s.media_type}:${s.tmdb_id}`
+    map.set(key, (map.get(key) ?? 0) + 1)
+  }
+  return map
+})
+
+const rankedDeck = computed(() =>
+  buildRankedDeck({
+    catalog: catalog.value,
+    filter: mediaFilter.value,
+    mySwipedKeys: mySwipedKeys.value,
+    partnerPositiveKeys: partnerPositiveKeys.value,
+    memberWeights: memberWeights.value,
+    isShared: activeProfile.value?.type === 'shared',
+  })
+)
+
+async function loadCatalog() {
+  loadingDeck.value = true
+  try {
+    const res = await fetchMediaCatalog('both')
+    catalog.value = res.items
+    catalogMode.value = res.mode
+  } finally {
+    loadingDeck.value = false
+  }
+}
+
+async function loadProfiles() {
+  if (!session.value) return
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('*')
+    .order('type', { ascending: true })
+    .order('created_at', { ascending: true })
+
+  if (error) {
+    console.error('Failed to load profiles', error)
+    return
+  }
+
+  profiles.value = (data ?? []) as Profile[]
+  const stored = localStorage.getItem('swiper:activeProfileId')
+  const match = profiles.value.find((p) => p.id === stored)
+  if (match) {
+    activeProfileId.value = match.id
+  } else if (profiles.value[0]) {
+    activeProfileId.value = profiles.value[0].id
+  }
+}
+
+function unsubscribeRealtime() {
+  if (realtimeChannel) {
+    supabase.removeChannel(realtimeChannel)
+    realtimeChannel = null
+  }
+}
+
+function subscribeRealtime(profileId: string) {
+  unsubscribeRealtime()
+  if (activeProfile.value?.type !== 'shared') return
+
+  realtimeChannel = supabase
+    .channel(`swipes:${profileId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'swipes',
+        filter: `profile_id=eq.${profileId}`,
+      },
+      async (payload) => {
+        const row = payload.new as SwipeRecord | undefined
+        if (!row || !row.id) return
+        if (row.user_id === currentUserId.value) return
+
+        const idx = allSwipes.value.findIndex((s) => s.id === row.id)
+        if (idx >= 0) {
+          allSwipes.value[idx] = row
+        } else {
+          allSwipes.value.push(row)
+        }
+
+        // Trigger instant match popup if current user already liked/watchlisted this item
+        if (row.action === 'like' || row.action === 'watchlist') {
+          const mine = mySwipes.value.find(
+            (s) =>
+              s.media_type === row.media_type &&
+              s.tmdb_id === row.tmdb_id &&
+              (s.action === 'like' || s.action === 'watchlist')
+          )
+          if (mine) {
+            const partner = members.value.find((m) => m.user_id === row.user_id)
+            matchAlert.value = {
+              media: row.media_snapshot,
+              profileName: activeProfile.value?.name ?? 'Shared Space',
+              partnerNames: [partner?.display_name ?? 'Member'],
+            }
+          }
+        }
+      }
+    )
+    .subscribe()
+}
+
+async function loadProfileData(profileId: string) {
+  if (!profileId || !session.value) return
+  undoStack.value = []
+  localStorage.setItem('swiper:activeProfileId', profileId)
+
+  const [membersRes, swipesRes, weightsRes] = await Promise.all([
+    supabase
+      .from('profile_members')
+      .select('*')
+      .eq('profile_id', profileId),
+    supabase
+      .from('swipes')
+      .select('*')
+      .eq('profile_id', profileId)
+      .order('updated_at', { ascending: false }),
+    supabase
+      .from('taste_weights')
+      .select('*')
+      .eq('profile_id', profileId),
+  ])
+
+  members.value = (membersRes.data ?? []) as ProfileMember[]
+  allSwipes.value = (swipesRes.data ?? []) as SwipeRecord[]
+  memberWeights.value = (weightsRes.data ?? []) as TasteWeights[]
+
+  subscribeRealtime(profileId)
+}
+
+async function handleSwipe(item: ScoredMediaItem, action: SwipeAction) {
+  const profile = activeProfile.value
+  const uid = currentUserId.value
+  if (!profile || !uid) return
+
+  const snapshot: MediaItem = {
+    tmdb_id: item.tmdb_id,
+    media_type: item.media_type,
+    title: item.title,
+    overview: item.overview,
+    poster_path: item.poster_path,
+    backdrop_path: item.backdrop_path,
+    genres: item.genres,
+    keywords: item.keywords,
+    release_year: item.release_year,
+    runtime: item.runtime,
+    vote_average: item.vote_average,
+    popularity: item.popularity,
+    original_language: item.original_language,
+    source: item.source,
+    accent: item.accent,
+  }
+
+  // Optimistic local update
+  const now = new Date().toISOString()
+  const optimistic: SwipeRecord = {
+    id: `temp-${Date.now()}`,
+    profile_id: profile.id,
+    user_id: uid,
+    media_type: item.media_type,
+    tmdb_id: item.tmdb_id,
+    action,
+    media_snapshot: snapshot,
+    created_at: now,
+    updated_at: now,
+  }
+  allSwipes.value = [optimistic, ...allSwipes.value]
+  undoStack.value.push({ item: snapshot })
+
+  // Check if this triggers a match in a shared profile
+  if (
+    profile.type === 'shared' &&
+    (action === 'like' || action === 'watchlist')
+  ) {
+    const partnerSwipes = allSwipes.value.filter(
+      (s) =>
+        s.user_id !== uid &&
+        s.media_type === item.media_type &&
+        s.tmdb_id === item.tmdb_id &&
+        (s.action === 'like' || s.action === 'watchlist')
+    )
+    if (partnerSwipes.length > 0) {
+      const names = partnerSwipes.map((ps) => {
+        const m = members.value.find((mm) => mm.user_id === ps.user_id)
+        return m?.display_name ?? 'Member'
+      })
+      matchAlert.value = {
+        media: snapshot,
+        profileName: profile.name,
+        partnerNames: [...new Set(names)],
+      }
+    }
+  }
+
+  // Update taste weights optimistically
+  const baseWeights =
+    memberWeights.value.find((w) => w.user_id === uid) ??
+    emptyWeights(profile.id, uid)
+  const nextWeights = applySwipeToWeights(baseWeights, snapshot, action)
+  const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
+  if (wIdx >= 0) {
+    memberWeights.value[wIdx] = nextWeights
+  } else {
+    memberWeights.value.push(nextWeights)
+  }
+
+  // Persist swipe + weights
+  const { data: saved } = await supabase
+    .from('swipes')
+    .upsert(
+      {
+        profile_id: profile.id,
+        user_id: uid,
+        media_type: item.media_type,
+        tmdb_id: item.tmdb_id,
+        action,
+        media_snapshot: snapshot,
+        updated_at: now,
+      },
+      { onConflict: 'profile_id,user_id,media_type,tmdb_id' }
+    )
+    .select()
+    .single()
+
+  if (saved) {
+    const sIdx = allSwipes.value.findIndex((s) => s.id === optimistic.id)
+    if (sIdx >= 0) allSwipes.value[sIdx] = saved as SwipeRecord
+  }
+
+  await supabase.from('taste_weights').upsert(
+    {
+      profile_id: profile.id,
+      user_id: uid,
+      genres: nextWeights.genres,
+      keywords: nextWeights.keywords,
+      decades: nextWeights.decades,
+      updated_at: now,
+    },
+    { onConflict: 'profile_id,user_id' }
+  )
+}
+
+async function handleUndo() {
+  const last = undoStack.value.pop()
+  const profile = activeProfile.value
+  const uid = currentUserId.value
+  if (!last || !profile || !uid) return
+
+  allSwipes.value = allSwipes.value.filter(
+    (s) =>
+      !(
+        s.user_id === uid &&
+        s.media_type === last.item.media_type &&
+        s.tmdb_id === last.item.tmdb_id
+      )
+  )
+
+  await supabase
+    .from('swipes')
+    .delete()
+    .eq('profile_id', profile.id)
+    .eq('user_id', uid)
+    .eq('media_type', last.item.media_type)
+    .eq('tmdb_id', last.item.tmdb_id)
+
+  // Rebuild weights from remaining swipes
+  const rebuilt = rebuildWeightsFromSwipes(
+    profile.id,
+    uid,
+    mySwipes.value
+  )
+  const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
+  if (wIdx >= 0) {
+    memberWeights.value[wIdx] = rebuilt
+  } else {
+    memberWeights.value.push(rebuilt)
+  }
+
+  await supabase.from('taste_weights').upsert(
+    {
+      profile_id: profile.id,
+      user_id: uid,
+      genres: rebuilt.genres,
+      keywords: rebuilt.keywords,
+      decades: rebuilt.decades,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'profile_id,user_id' }
+  )
+}
+
+async function handleResetSkips() {
+  const profile = activeProfile.value
+  const uid = currentUserId.value
+  if (!profile || !uid) return
+
+  allSwipes.value = allSwipes.value.filter(
+    (s) => !(s.user_id === uid && s.action === 'skip')
+  )
+  await supabase
+    .from('swipes')
+    .delete()
+    .eq('profile_id', profile.id)
+    .eq('user_id', uid)
+    .eq('action', 'skip')
+}
+
+async function handleRemoveSwipe(swipe: SwipeRecord) {
+  const profile = activeProfile.value
+  const uid = currentUserId.value
+  if (!profile || !uid) return
+
+  allSwipes.value = allSwipes.value.filter((s) => s.id !== swipe.id)
+  await supabase.from('swipes').delete().eq('id', swipe.id)
+
+  const rebuilt = rebuildWeightsFromSwipes(profile.id, uid, mySwipes.value)
+  const wIdx = memberWeights.value.findIndex((w) => w.user_id === uid)
+  if (wIdx >= 0) memberWeights.value[wIdx] = rebuilt
+  await supabase.from('taste_weights').upsert(
+    {
+      profile_id: profile.id,
+      user_id: uid,
+      genres: rebuilt.genres,
+      keywords: rebuilt.keywords,
+      decades: rebuilt.decades,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'profile_id,user_id' }
+  )
+}
+
+async function handleCreateShared(name: string) {
+  const { data, error } = await supabase.rpc('create_shared_profile', {
+    p_name: name,
+  })
+  if (error) throw error
+  await loadProfiles()
+  if (data?.id) {
+    activeProfileId.value = data.id
+  }
+}
+
+async function handleJoinShared(code: string) {
+  const { data, error } = await supabase.rpc('join_shared_profile', {
+    p_invite_code: code,
+  })
+  if (error) throw error
+  await loadProfiles()
+  if (data?.id) {
+    activeProfileId.value = data.id
+  }
+}
+
+async function handleSignOut() {
+  unsubscribeRealtime()
+  await supabase.auth.signOut()
+  profiles.value = []
+  activeProfileId.value = ''
+  allSwipes.value = []
+  memberWeights.value = []
+  members.value = []
+}
+
+function selectProfile(id: string) {
+  activeProfileId.value = id
+  showSwitcher.value = false
+}
+
+watch(activeProfileId, (id) => {
+  if (id) loadProfileData(id)
+})
+
+onMounted(async () => {
+  const { data } = await supabase.auth.getSession()
+  session.value = data.session
+  authReady.value = true
+
+  supabase.auth.onAuthStateChange((_event, nextSession) => {
+    session.value = nextSession
+    if (nextSession) {
+      loadProfiles()
+      loadCatalog()
+    } else {
+      unsubscribeRealtime()
+    }
+  })
+
+  if (session.value) {
+    await Promise.all([loadProfiles(), loadCatalog()])
+  }
+})
+
+onUnmounted(() => unsubscribeRealtime())
+</script>
+
+<template>
+  <div v-if="!authReady" class="flex h-full items-center justify-center bg-zinc-950">
+    <Flame class="h-8 w-8 animate-pulse text-rose-500" />
+  </div>
+
+  <AuthView v-else-if="!session" @authenticated="loadProfiles" />
+
+  <div v-else class="flex h-full flex-col overflow-hidden bg-zinc-950">
+    <!-- Header -->
+    <header
+      class="relative z-30 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-zinc-950/90 px-4 pb-2.5 backdrop-blur-md pt-safe"
+    >
+      <!-- Profile Switcher Pill -->
+      <div class="relative">
+        <button
+          type="button"
+          class="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-3 text-xs font-semibold text-white transition hover:bg-zinc-800"
+          @click="showSwitcher = !showSwitcher"
+        >
+          <Users
+            v-if="activeProfile?.type === 'shared'"
+            class="h-3.5 w-3.5 text-emerald-400"
+          />
+          <User v-else class="h-3.5 w-3.5 text-violet-400" />
+          <span class="max-w-[120px] truncate">{{
+            activeProfile?.name ?? 'Profile'
+          }}</span>
+          <ChevronDown class="h-3.5 w-3.5 text-zinc-400" />
+        </button>
+
+        <!-- Dropdown -->
+        <div
+          v-if="showSwitcher"
+          class="absolute left-0 top-11 z-40 w-56 rounded-2xl border border-white/10 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur-xl"
+        >
+          <button
+            v-for="p in profiles"
+            :key="p.id"
+            type="button"
+            class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition"
+            :class="
+              p.id === activeProfileId
+                ? 'bg-white/10 text-white'
+                : 'text-zinc-300 hover:bg-white/5'
+            "
+            @click="selectProfile(p.id)"
+          >
+            <Users
+              v-if="p.type === 'shared'"
+              class="h-3.5 w-3.5 shrink-0 text-emerald-400"
+            />
+            <User v-else class="h-3.5 w-3.5 shrink-0 text-violet-400" />
+            <span class="truncate">{{ p.name }}</span>
+          </button>
+          <div class="my-1 border-t border-white/10" />
+          <button
+            type="button"
+            class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-rose-300 transition hover:bg-white/5"
+            @click="showSwitcher = false; activeTab = 'profiles'"
+          >
+            Manage or join spaces…
+          </button>
+        </div>
+      </div>
+
+      <!-- Movies | Series | Both Toggle -->
+      <div
+        v-if="activeTab === 'discover'"
+        class="flex items-center rounded-full border border-white/10 bg-zinc-900 p-0.5 text-[11px] font-semibold"
+      >
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+          :class="
+            mediaFilter === 'both'
+              ? 'bg-white text-zinc-950'
+              : 'text-zinc-400 hover:text-zinc-200'
+          "
+          @click="mediaFilter = 'both'"
+        >
+          <Layers class="h-3 w-3" />
+          All
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+          :class="
+            mediaFilter === 'movie'
+              ? 'bg-white text-zinc-950'
+              : 'text-zinc-400 hover:text-zinc-200'
+          "
+          @click="mediaFilter = 'movie'"
+        >
+          <Film class="h-3 w-3" />
+          Film
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded-full px-2.5 py-1 transition"
+          :class="
+            mediaFilter === 'tv'
+              ? 'bg-white text-zinc-950'
+              : 'text-zinc-400 hover:text-zinc-200'
+          "
+          @click="mediaFilter = 'tv'"
+        >
+          <Tv class="h-3 w-3" />
+          TV
+        </button>
+      </div>
+    </header>
+
+    <!-- Backdrop for closing switcher -->
+    <div
+      v-if="showSwitcher"
+      class="fixed inset-0 z-20"
+      @click="showSwitcher = false"
+    />
+
+    <!-- Main View -->
+    <main class="min-h-0 flex-1 overflow-hidden">
+      <SwipeDeck
+        v-if="activeTab === 'discover'"
+        :deck="rankedDeck"
+        :can-undo="undoStack.length > 0"
+        :catalog-mode="catalogMode"
+        :loading="loadingDeck"
+        @swipe="handleSwipe"
+        @undo="handleUndo"
+        @reset-skips="handleResetSkips"
+      />
+
+      <WatchlistView
+        v-else-if="activeTab === 'library' && activeProfile"
+        :active-profile="activeProfile"
+        :my-swipes="mySwipes"
+        :all-swipes="allSwipes"
+        :current-user-id="currentUserId"
+        @remove-swipe="handleRemoveSwipe"
+      />
+
+      <ProfilesView
+        v-else
+        :profiles="profiles"
+        :active-profile-id="activeProfileId"
+        :members="members"
+        :user-email="userEmail"
+        :active-weights="myWeights"
+        :swipe-count="mySwipes.length"
+        @select="selectProfile"
+        @create-shared="handleCreateShared"
+        @join-shared="handleJoinShared"
+        @sign-out="handleSignOut"
+      />
+    </main>
+
+    <!-- Bottom Tab Bar -->
+    <nav
+      class="grid grid-cols-3 border-t border-white/[0.06] bg-zinc-950/95 px-2 pt-2 backdrop-blur-md pb-safe"
+    >
+      <button
+        type="button"
+        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        :class="
+          activeTab === 'discover' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+        "
+        @click="activeTab = 'discover'"
+      >
+        <Flame class="h-5 w-5" />
+        <span>Discover</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        :class="
+          activeTab === 'library' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+        "
+        @click="activeTab = 'library'"
+      >
+        <Bookmark class="h-5 w-5" />
+        <span>{{ activeProfile?.type === 'shared' ? 'Matches' : 'Watchlist' }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        :class="
+          activeTab === 'profiles' ? 'text-rose-400' : 'text-zinc-500 hover:text-zinc-300'
+        "
+        @click="activeTab = 'profiles'"
+      >
+        <Users class="h-5 w-5" />
+        <span>Profiles</span>
+      </button>
+    </nav>
+
+    <!-- Realtime Match Modal -->
+    <MatchModal
+      v-if="matchAlert"
+      :match="matchAlert"
+      @close="matchAlert = null"
+      @view-matches="matchAlert = null; activeTab = 'library'"
+    />
+  </div>
+</template>

@@ -1,0 +1,337 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import {
+  User,
+  Users,
+  Plus,
+  Copy,
+  Check,
+  KeyRound,
+  LogOut,
+  Sparkles,
+  Loader2,
+} from 'lucide-vue-next'
+import type { Profile, ProfileMember, TasteWeights } from '../types'
+import { topTraits } from '../lib/recommender'
+
+const props = defineProps<{
+  profiles: Profile[]
+  activeProfileId: string
+  members: ProfileMember[]
+  userEmail: string
+  activeWeights: TasteWeights | null
+  swipeCount: number
+}>()
+
+const emit = defineEmits<{
+  (e: 'select', profileId: string): void
+  (e: 'createShared', name: string): Promise<void>
+  (e: 'joinShared', code: string): Promise<void>
+  (e: 'signOut'): void
+}>()
+
+const newName = ref('')
+const inviteInput = ref('')
+const creating = ref(false)
+const joining = ref(false)
+const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
+const copiedCode = ref<string | null>(null)
+
+const topGenres = computed(() =>
+  props.activeWeights ? topTraits(props.activeWeights.genres, 6) : []
+)
+const maxGenreScore = computed(() =>
+  Math.max(1, ...topGenres.value.map((g) => g.score))
+)
+
+const topKeywords = computed(() =>
+  props.activeWeights ? topTraits(props.activeWeights.keywords, 8) : []
+)
+
+const activeProfile = computed(() =>
+  props.profiles.find((p) => p.id === props.activeProfileId)
+)
+
+async function handleCreate() {
+  if (!newName.value.trim()) return
+  feedback.value = null
+  creating.value = true
+  try {
+    await emit('createShared', newName.value.trim())
+    feedback.value = { type: 'ok', text: `Created "${newName.value.trim()}"!` }
+    newName.value = ''
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Could not create profile.',
+    }
+  } finally {
+    creating.value = false
+  }
+}
+
+async function handleJoin() {
+  if (!inviteInput.value.trim()) return
+  feedback.value = null
+  joining.value = true
+  try {
+    await emit('joinShared', inviteInput.value.trim())
+    feedback.value = { type: 'ok', text: 'Joined shared profile!' }
+    inviteInput.value = ''
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Invalid invite code.',
+    }
+  } finally {
+    joining.value = false
+  }
+}
+
+async function copyCode(code: string) {
+  try {
+    await navigator.clipboard.writeText(code)
+    copiedCode.value = code
+    setTimeout(() => {
+      if (copiedCode.value === code) copiedCode.value = null
+    }, 1800)
+  } catch {
+    // ignore clipboard failures in restricted contexts
+  }
+}
+</script>
+
+<template>
+  <div class="mx-auto h-full w-full max-w-md space-y-5 overflow-y-auto px-4 pb-8 pt-3 no-scrollbar">
+    <!-- Active Taste Profile -->
+    <section
+      class="rounded-3xl border border-white/10 bg-zinc-900/80 p-5"
+    >
+      <div class="flex items-center justify-between">
+        <div>
+          <p class="text-[11px] font-semibold uppercase tracking-wider text-rose-400">
+            Active Taste Engine
+          </p>
+          <h3 class="mt-0.5 text-lg font-bold text-white">
+            {{ activeProfile?.name ?? 'My Taste' }}
+          </h3>
+        </div>
+        <div
+          class="rounded-full bg-white/5 px-3 py-1 text-xs font-medium text-zinc-300"
+        >
+          {{ swipeCount }} swipes
+        </div>
+      </div>
+
+      <div v-if="topGenres.length > 0" class="mt-4 space-y-2.5">
+        <div
+          v-for="g in topGenres"
+          :key="g.label"
+          class="space-y-1"
+        >
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-zinc-200">{{ g.label }}</span>
+            <span class="text-zinc-500">+{{ g.score.toFixed(1) }}</span>
+          </div>
+          <div class="h-1.5 overflow-hidden rounded-full bg-zinc-800">
+            <div
+              class="h-full rounded-full bg-gradient-to-r from-rose-500 to-violet-500 transition-all duration-300"
+              :style="{ width: `${Math.min(100, (g.score / maxGenreScore) * 100)}%` }"
+            />
+          </div>
+        </div>
+      </div>
+      <p
+        v-else
+        class="mt-3 flex items-center gap-2 text-xs text-zinc-400"
+      >
+        <Sparkles class="h-3.5 w-3.5 text-rose-400" />
+        Swipe a few titles in this profile to unlock your top genres &amp; vibes.
+      </p>
+
+      <div v-if="topKeywords.length > 0" class="mt-4 flex flex-wrap gap-1.5">
+        <span
+          v-for="k in topKeywords"
+          :key="k.label"
+          class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] text-zinc-300"
+        >
+          #{{ k.label }}
+        </span>
+      </div>
+    </section>
+
+    <!-- Profiles list -->
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+        Your Profiles (Isolated)
+      </h3>
+
+      <button
+        v-for="profile in profiles"
+        :key="profile.id"
+        type="button"
+        class="flex w-full items-center justify-between rounded-2xl border p-3.5 text-left transition"
+        :class="
+          profile.id === activeProfileId
+            ? 'border-rose-500/40 bg-rose-500/10'
+            : 'border-white/10 bg-zinc-900/60 hover:bg-zinc-900'
+        "
+        @click="emit('select', profile.id)"
+      >
+        <div class="flex items-center gap-3 min-w-0">
+          <div
+            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+            :class="
+              profile.type === 'personal'
+                ? 'bg-violet-500/20 text-violet-300'
+                : 'bg-emerald-500/20 text-emerald-300'
+            "
+          >
+            <User v-if="profile.type === 'personal'" class="h-5 w-5" />
+            <Users v-else class="h-5 w-5" />
+          </div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <p class="truncate text-sm font-semibold text-white">
+                {{ profile.name }}
+              </p>
+              <span
+                class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  profile.type === 'personal'
+                    ? 'bg-violet-500/15 text-violet-300'
+                    : 'bg-emerald-500/15 text-emerald-300'
+                "
+              >
+                {{ profile.type === 'personal' ? 'Private' : 'Shared' }}
+              </span>
+            </div>
+            <p
+              v-if="profile.type === 'shared' && profile.invite_code"
+              class="mt-0.5 font-mono text-[11px] text-zinc-400"
+            >
+              Invite: {{ profile.invite_code }}
+            </p>
+            <p v-else class="mt-0.5 text-[11px] text-zinc-400">
+              Only visible to you
+            </p>
+          </div>
+        </div>
+
+        <button
+          v-if="profile.type === 'shared' && profile.invite_code"
+          type="button"
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/5 text-zinc-300 transition hover:bg-white/10"
+          title="Copy invite code"
+          @click.stop="copyCode(profile.invite_code)"
+        >
+          <Check
+            v-if="copiedCode === profile.invite_code"
+            class="h-4 w-4 text-emerald-400"
+          />
+          <Copy v-else class="h-3.5 w-3.5" />
+        </button>
+      </button>
+    </section>
+
+    <!-- Members in active shared profile -->
+    <section
+      v-if="activeProfile?.type === 'shared' && members.length > 0"
+      class="rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
+    >
+      <p class="mb-2.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+        Members in {{ activeProfile.name }}
+      </p>
+      <div class="flex flex-wrap gap-2">
+        <span
+          v-for="m in members"
+          :key="m.user_id"
+          class="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-zinc-200"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          {{ m.display_name || 'Member' }}
+          <span v-if="m.role === 'owner'" class="text-[10px] text-zinc-400"
+            >· host</span
+          >
+        </span>
+      </div>
+    </section>
+
+    <!-- Create / Join Shared Profile -->
+    <section class="space-y-3 rounded-3xl border border-white/10 bg-zinc-900/70 p-4">
+      <h3 class="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+        Shared Spaces
+      </h3>
+
+      <form class="flex gap-2" @submit.prevent="handleCreate">
+        <input
+          v-model="newName"
+          type="text"
+          maxlength="40"
+          placeholder="New space (e.g. Movie Night)"
+          class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-2.5 text-sm text-white placeholder-zinc-500 outline-none focus:border-emerald-500/50"
+        />
+        <button
+          type="submit"
+          :disabled="creating || !newName.trim()"
+          class="flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+        >
+          <Loader2 v-if="creating" class="h-4 w-4 animate-spin" />
+          <Plus v-else class="h-4 w-4" />
+          Create
+        </button>
+      </form>
+
+      <form class="flex gap-2" @submit.prevent="handleJoin">
+        <input
+          v-model="inviteInput"
+          type="text"
+          maxlength="12"
+          placeholder="Enter invite code"
+          class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-2.5 font-mono text-sm uppercase text-white placeholder-zinc-500 outline-none focus:border-violet-500/50"
+        />
+        <button
+          type="submit"
+          :disabled="joining || !inviteInput.trim()"
+          class="flex shrink-0 items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2.5 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-40"
+        >
+          <Loader2 v-if="joining" class="h-4 w-4 animate-spin" />
+          <KeyRound v-else class="h-4 w-4" />
+          Join
+        </button>
+      </form>
+
+      <p
+        v-if="feedback"
+        class="rounded-xl px-3 py-2 text-xs"
+        :class="
+          feedback.type === 'ok'
+            ? 'bg-emerald-500/15 text-emerald-200'
+            : 'bg-rose-500/15 text-rose-200'
+        "
+      >
+        {{ feedback.text }}
+      </p>
+    </section>
+
+    <!-- Account footer -->
+    <div
+      class="flex items-center justify-between rounded-2xl border border-white/10 bg-zinc-900/50 px-4 py-3"
+    >
+      <div class="min-w-0">
+        <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+          Signed in as
+        </p>
+        <p class="truncate text-xs text-zinc-200">{{ userEmail }}</p>
+      </div>
+      <button
+        type="button"
+        class="flex items-center gap-1.5 rounded-xl bg-white/5 px-3 py-2 text-xs font-medium text-zinc-300 transition hover:bg-rose-500/15 hover:text-rose-200"
+        @click="emit('signOut')"
+      >
+        <LogOut class="h-3.5 w-3.5" />
+        Sign out
+      </button>
+    </div>
+  </div>
+</template>
