@@ -26,11 +26,12 @@ import MediaDetailModal from './MediaDetailModal.vue'
 const UNLOCK_THRESHOLD = 20
 
 const props = defineProps<{
-  activeProfile: Profile
+  activeProfile: Profile | null
   deck: ScoredMediaItem[]
   allSwipes: SwipeRecord[]
   memberWeights: TasteWeights[]
   swipeCount: number
+  loading?: boolean
   loadingMore: boolean
   hasMorePages: boolean
 }>()
@@ -136,9 +137,32 @@ function act(item: MediaItem, action: SwipeAction) {
 
 <template>
   <div class="mx-auto h-full w-full max-w-md overflow-y-auto px-4 pb-8 pt-3 no-scrollbar">
+    <!-- Loading Skeleton -->
+    <div v-if="loading || !activeProfile" class="space-y-6">
+      <div class="flex items-end justify-between">
+        <div class="space-y-2">
+          <div class="h-3 w-28 animate-pulse rounded bg-amber-400/15" />
+          <div class="h-6 w-36 animate-pulse rounded-lg bg-white/10" />
+        </div>
+        <div class="h-7 w-7 animate-pulse rounded-full bg-white/10" />
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <div
+          v-for="n in 6"
+          :key="n"
+          class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80"
+        >
+          <div class="aspect-[2/3] w-full animate-pulse bg-white/[0.06]" />
+          <div class="p-2.5">
+            <div class="h-2.5 w-3/4 animate-pulse rounded bg-white/10" />
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Locked State -->
     <div
-      v-if="!isUnlocked"
+      v-else-if="!isUnlocked"
       class="mt-10 flex flex-col items-center rounded-3xl border border-white/10 bg-zinc-900/70 px-6 py-10 text-center"
     >
       <div
@@ -184,7 +208,7 @@ function act(item: MediaItem, action: SwipeAction) {
           <p class="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-amber-400">
             <Sparkles class="h-3.5 w-3.5" />
             {{
-              activeProfile.type === 'shared'
+              activeProfile?.type === 'shared'
                 ? `Best for ${activeProfile.name}`
                 : 'Curated For You'
             }}
@@ -208,9 +232,23 @@ function act(item: MediaItem, action: SwipeAction) {
         </div>
       </div>
 
+      <!-- Initial picks skeleton -->
+      <div v-if="deck.length === 0 && loadingMore" class="grid grid-cols-2 gap-3">
+        <div
+          v-for="n in 6"
+          :key="n"
+          class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80"
+        >
+          <div class="aspect-[2/3] w-full animate-pulse bg-white/[0.06]" />
+          <div class="p-2.5">
+            <div class="h-2.5 w-3/4 animate-pulse rounded bg-white/10" />
+          </div>
+        </div>
+      </div>
+
       <!-- Empty state -->
       <div
-        v-if="deck.length === 0"
+        v-else-if="deck.length === 0"
         class="rounded-3xl border border-dashed border-white/15 bg-zinc-900/40 px-6 py-10 text-center"
       >
         <p class="text-sm font-semibold text-white">No unswiped matches right now</p>

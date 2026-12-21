@@ -27,12 +27,13 @@ import { posterUrl } from '../lib/tmdb'
 import MediaDetailModal from './MediaDetailModal.vue'
 
 const props = defineProps<{
-  activeProfile: Profile
+  activeProfile: Profile | null
   mySwipes: SwipeRecord[]
   allSwipes: SwipeRecord[]
   currentUserId: string
   memberCount: number
   members: ProfileMember[]
+  loading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -41,11 +42,11 @@ const emit = defineEmits<{
 }>()
 
 const subTab = ref<'watchlist' | 'liked' | 'matches'>(
-  props.activeProfile.type === 'shared' ? 'matches' : 'watchlist'
+  props.activeProfile?.type === 'shared' ? 'matches' : 'watchlist'
 )
 
 watch(
-  () => props.activeProfile.type,
+  () => props.activeProfile?.type,
   (type) => {
     if (type !== 'shared' && subTab.value === 'matches') {
       subTab.value = 'watchlist'
@@ -99,7 +100,7 @@ interface MatchEntry {
 }
 
 const matches = computed<MatchEntry[]>(() => {
-  if (props.activeProfile.type !== 'shared') return []
+  if (props.activeProfile?.type !== 'shared') return []
   const byMedia = new Map<
     string,
     {
@@ -261,13 +262,40 @@ function onDetailRemove(item: MediaItem) {
 
 <template>
   <div class="mx-auto flex h-full w-full max-w-md flex-col px-4 pt-3">
+    <!-- Loading Skeleton -->
+    <template v-if="loading || !activeProfile">
+      <div class="mb-2.5 grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-zinc-900/80 p-1">
+        <div class="h-8 animate-pulse rounded-xl bg-white/10" />
+        <div class="h-8 animate-pulse rounded-xl bg-white/[0.04]" />
+      </div>
+      <div class="mb-3 flex items-center gap-2">
+        <div class="h-8 flex-1 animate-pulse rounded-xl border border-white/10 bg-zinc-900/70" />
+        <div class="h-8 w-20 animate-pulse rounded-xl border border-white/10 bg-zinc-900/70" />
+      </div>
+      <div class="space-y-3">
+        <div
+          v-for="n in 5"
+          :key="n"
+          class="flex items-center gap-3 rounded-2xl border border-white/10 bg-zinc-900/70 p-3"
+        >
+          <div class="h-16 w-12 shrink-0 animate-pulse rounded-xl bg-white/10" />
+          <div class="min-w-0 flex-1 space-y-2">
+            <div class="h-2.5 w-24 animate-pulse rounded bg-white/10" />
+            <div class="h-4 w-3/4 animate-pulse rounded bg-white/12" />
+            <div class="h-2.5 w-1/2 animate-pulse rounded bg-white/8" />
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <template v-else>
     <!-- Segmented control -->
     <div
       class="mb-2.5 grid rounded-2xl border border-white/10 bg-zinc-900/80 p-1 text-xs font-semibold"
-      :class="activeProfile.type === 'shared' ? 'grid-cols-3' : 'grid-cols-2'"
+      :class="activeProfile?.type === 'shared' ? 'grid-cols-3' : 'grid-cols-2'"
     >
       <button
-        v-if="activeProfile.type === 'shared'"
+        v-if="activeProfile?.type === 'shared'"
         type="button"
         class="flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
         :class="
@@ -354,7 +382,7 @@ function onDetailRemove(item: MediaItem) {
         {{ opt.label }}
       </button>
 
-      <template v-if="subTab === 'matches' && activeProfile.type === 'shared' && matches.length > 0">
+      <template v-if="subTab === 'matches' && activeProfile?.type === 'shared' && matches.length > 0">
         <span class="mx-0.5 h-4 w-px shrink-0 bg-white/10" />
         <button
           type="button"
@@ -394,7 +422,7 @@ function onDetailRemove(item: MediaItem) {
 
     <div class="flex-1 overflow-y-auto pb-6 no-scrollbar">
       <!-- Matches list -->
-      <template v-if="subTab === 'matches' && activeProfile.type === 'shared'">
+      <template v-if="subTab === 'matches' && activeProfile?.type === 'shared'">
         <div
           v-if="filteredMatches.length === 0"
           class="mt-10 flex flex-col items-center rounded-3xl border border-dashed border-white/10 bg-zinc-900/40 px-6 py-10 text-center"
@@ -589,6 +617,7 @@ function onDetailRemove(item: MediaItem) {
         </div>
       </template>
     </div>
+    </template>
 
     <!-- Pick for Us Roulette Modal -->
     <div

@@ -71,7 +71,10 @@ const members = ref<ProfileMember[]>([])
 const showSwitcher = ref(false)
 
 const catalog = ref<MediaItem[]>([])
-const catalogMode = ref<'tmdb' | 'mock'>('mock')
+const catalogMode = ref<'tmdb' | 'mock'>('tmdb')
+const loadingProfiles = ref(false)
+const loadingProfileData = ref(false)
+const loadedProfileId = ref('')
 const loadingDeck = ref(false)
 const loadingMore = ref(false)
 const deckInitialized = ref(false)
@@ -79,6 +82,12 @@ const nextPage = ref(1)
 const hasMorePages = ref(true)
 const pinnedCardKeys = ref<string[]>([])
 const PINNED_STACK_SIZE = 3
+
+let profileLoadSeq = 0
+let deckLoadSeq = 0
+let forYouSeq = 0
+let inFlightMoreSeq: number | null = null
+let bootstrappedUserId: string | null = null
 
 const forYouCatalog = ref<MediaItem[]>([])
 const loadingForYou = ref(false)
@@ -149,6 +158,17 @@ const hasActiveTune = computed(
   () => boostedGenres.value.length > 0 || hasActiveDiscoveryFilters(discoveryFilters.value)
 )
 
+const isProfileLoading = computed(
+  () =>
+    loadingProfiles.value ||
+    loadingProfileData.value ||
+    (Boolean(activeProfileId.value) && loadedProfileId.value !== activeProfileId.value)
+)
+
+const isDeckLoading = computed(
+  () => isProfileLoading.value || loadingDeck.value || !deckInitialized.value
+)
+
 const SKIP_SNOOZE_MS = 30 * 24 * 60 * 60 * 1000 // 30 days
 
 const mySwipedKeys = computed(() => {
@@ -216,7 +236,14 @@ function syncPinnedCards(list: ScoredMediaItem[], reset = false) {
   }
 }
 
-watch(rankedDeck, (list) => syncPinnedCards(list), { immediate: true })
+watch(
+  rankedDeck,
+  (list) => {
+    if (isProfileLoading.value || loadingDeck.value) return
+    syncPinnedCards(list)
+  },
+  { immediate: true }
+)
 
 const displayedDeck = computed<ScoredMediaItem[]>(() => {
   const byKey = new Map(rankedDeck.value.map((item) => [mediaKey(item), item]))
@@ -353,11 +380,12 @@ function mergeForYouItems(incoming: MediaItem[]) {
 }
 
 async function fetchForYouPool(reset = false) {
-  if (loadingForYou.value) return
+  let seq = forYouSeq
   if (reset) {
+    seq = ++forYouSeq
     forYouPage.value = 1
     hasMoreForYou.value = true
-  } else if (!hasMoreForYou.value) {
+  } else if (loadingForYou.value || !hasMoreForYou.value) {
     return
   }
 
@@ -376,20 +404,23 @@ async function fetchForYouPool(reset = false) {
       excludeKeys: hints.excludeKeys,
       filters: hints.filters,
     })
+    if (seq !== forYouSeq) return
     if (res.mode === 'tmdb' && res.items.length > 0) {
       mergeForYouItems(res.items)
       forYouPage.value = pageToFetch + 1
       forYouLoadedForProfile.value = activeProfileId.value
-      void enrichForYouTop(12)
+      void enrichForYouTop(12, seq)
     } else {
       hasMoreForYou.value = false
     }
   } finally {
-    loadingForYou.value = false
+    if (seq === forYouSeq) {
+      loadingForYou.value = false
+    }
   }
 }
 
-async function enrichForYouTop(maxItems = 12) {
+async function enrichForYouTop(maxItems = 12, expectedSeq = forYouSeq) {
   if (catalogMode.value !== 'tmdb') return
   const targets = forYouDeck.value
     .filter((item) => {
@@ -407,7 +438,7 @@ async function enrichForYouTop(maxItems = 12) {
   const enriched = await enrichMediaBatch(
     targets.map((t) => ({ media_type: t.media_type, tmdb_id: t.tmdb_id }))
   )
-  if (enriched.length === 0) return
+  if (expectedSeq !== forYouSeq || enriched.length === 0) return
 
   const byKey = new Map(enriched.map((e) => [`${e.media_type}:${e.tmdb_id}`, e]))
   const patchList = (list: MediaItem[]) =>
@@ -478,35 +509,27 @@ async function applyVibeBoost(selected: string[], nextFilters: DiscoveryFilters)
   }
 
   // Immediately pull a fresh page tuned to the selected vibes & filters
+  const dSeq = ++deckLoadSeq
+  forYouSeq++
   nextPage.value = 1
   hasMorePages.value = true
   pinnedCardKeys.value = []
+  forYouCatalog.value = []
+  forYouLoadedForProfile.value = ''
+  forYouPage.value = 1
+  hasMoreForYou.value = true
   loadingDeck.value = true
   try {
-    const hints = buildDiscoveryHints()
-    const res = await fetchMediaCatalog('both', {
-      page: 1,
-      genres: hints.genres,
-      excludeGenres: hints.excludeGenres,
-      seedMovies: hints.seedMovieIds,
-      seedTv: hints.seedTvIds,
-      memberSeedMovies: hints.memberSeedMovies,
-      memberSeedTv: hints.memberSeedTv,
-      excludeKeys: hints.excludeKeys,
-      filters: hints.filters,
-    })
-    catalogMode.value = res.mode
-    if (res.items.length > 0) {
-      mergeCatalogItems(res.items)
-      nextPage.value = 2
+    await ensureDeckDepth(12, 3, dSeq, { forceFirstPage: true })
+    if (dSeq === deckLoadSeq) {
+      syncPinnedCards(rankedDeck.value, true)
     }
-    syncPinnedCards(rankedDeck.value, true)
-    void enrichUpcomingCandidates(12)
   } finally {
-    loadingDeck.value = false
+    if (dSeq === deckLoadSeq) {
+      loadingDeck.value = false
+    }
   }
-  if (activeTab.value === 'picks') {
-    forYouCatalog.value = []
+  if (activeTab.value === 'picks' && mySwipes.value.length >= 20) {
     void fetchForYouPool(true)
   }
 }
@@ -529,44 +552,40 @@ function mergeCatalogItems(incoming: MediaItem[]): number {
   return fresh.length
 }
 
-async function fetchNextCatalogPage(): Promise<boolean> {
-  if (loadingMore.value || !hasMorePages.value) return false
-  loadingMore.value = true
-  try {
-    const pageToFetch = nextPage.value
-    const hints = buildDiscoveryHints()
-    const res = await fetchMediaCatalog('both', {
-      page: pageToFetch,
-      genres: hints.genres,
-      excludeGenres: hints.excludeGenres,
-      seedMovies: hints.seedMovieIds,
-      seedTv: hints.seedTvIds,
-      memberSeedMovies: hints.memberSeedMovies,
-      memberSeedTv: hints.memberSeedTv,
-      excludeKeys: hints.excludeKeys,
-      filters: hints.filters,
-    })
-    catalogMode.value = res.mode
-    if (res.mode === 'mock') {
-      if (pageToFetch === 1) mergeCatalogItems(res.items)
-      hasMorePages.value = false
-      return false
-    }
-    nextPage.value = pageToFetch + 1
-    if (res.items.length === 0) {
-      hasMorePages.value = false
-      return false
-    }
-    mergeCatalogItems(res.items)
-    return true
-  } finally {
-    loadingMore.value = false
+async function fetchNextCatalogPage(expectedSeq = deckLoadSeq): Promise<boolean> {
+  if (expectedSeq !== deckLoadSeq || !hasMorePages.value) return false
+  const pageToFetch = nextPage.value
+  const hints = buildDiscoveryHints()
+  const res = await fetchMediaCatalog('both', {
+    page: pageToFetch,
+    genres: hints.genres,
+    excludeGenres: hints.excludeGenres,
+    seedMovies: hints.seedMovieIds,
+    seedTv: hints.seedTvIds,
+    memberSeedMovies: hints.memberSeedMovies,
+    memberSeedTv: hints.memberSeedTv,
+    excludeKeys: hints.excludeKeys,
+    filters: hints.filters,
+  })
+  if (expectedSeq !== deckLoadSeq) return false
+  catalogMode.value = res.mode
+  if (res.mode === 'mock') {
+    if (pageToFetch === 1) mergeCatalogItems(res.items)
+    hasMorePages.value = false
+    return false
   }
+  nextPage.value = pageToFetch + 1
+  if (res.items.length === 0) {
+    hasMorePages.value = false
+    return false
+  }
+  mergeCatalogItems(res.items)
+  return true
 }
 
 const enrichingKeys = new Set<string>()
 
-async function enrichUpcomingCandidates(maxItems = 12) {
+async function enrichUpcomingCandidates(maxItems = 12, expectedSeq = deckLoadSeq) {
   if (catalogMode.value !== 'tmdb') return
   const targets = rankedDeck.value
     .filter((item) => {
@@ -584,7 +603,7 @@ async function enrichUpcomingCandidates(maxItems = 12) {
   const enriched = await enrichMediaBatch(
     targets.map((t) => ({ media_type: t.media_type, tmdb_id: t.tmdb_id }))
   )
-  if (enriched.length === 0) return
+  if (expectedSeq !== deckLoadSeq || enriched.length === 0) return
 
   const byKey = new Map(
     enriched.map((e) => [`${e.media_type}:${e.tmdb_id}`, e])
@@ -607,41 +626,78 @@ async function enrichUpcomingCandidates(maxItems = 12) {
   })
 }
 
-async function ensureDeckDepth(minCards = 12, maxPages = 4) {
-  let fetched = 0
-  while (
-    rankedDeck.value.length < minCards &&
-    hasMorePages.value &&
-    fetched < maxPages
-  ) {
-    const ok = await fetchNextCatalogPage()
-    if (!ok) break
-    fetched++
+async function ensureDeckDepth(
+  minCards = 12,
+  maxPages = 4,
+  expectedSeq = deckLoadSeq,
+  options?: { forceFirstPage?: boolean }
+) {
+  if (expectedSeq !== deckLoadSeq || !hasMorePages.value || inFlightMoreSeq === expectedSeq) {
+    return
   }
-  void enrichUpcomingCandidates(12)
+  if (!options?.forceFirstPage && rankedDeck.value.length >= minCards) {
+    void enrichUpcomingCandidates(12, expectedSeq)
+    return
+  }
+
+  inFlightMoreSeq = expectedSeq
+  loadingMore.value = true
+  try {
+    let fetched = 0
+    while (
+      ((options?.forceFirstPage && fetched === 0) || rankedDeck.value.length < minCards) &&
+      hasMorePages.value &&
+      fetched < maxPages &&
+      expectedSeq === deckLoadSeq
+    ) {
+      const ok = await fetchNextCatalogPage(expectedSeq)
+      if (!ok) break
+      fetched++
+    }
+  } finally {
+    if (inFlightMoreSeq === expectedSeq) {
+      inFlightMoreSeq = null
+    }
+    if (expectedSeq === deckLoadSeq) {
+      loadingMore.value = false
+    }
+  }
+  if (expectedSeq === deckLoadSeq) {
+    void enrichUpcomingCandidates(12, expectedSeq)
+  }
 }
 
-async function loadCatalog() {
-  loadingDeck.value = catalog.value.length === 0
+async function loadCatalog(expectedSeq = ++deckLoadSeq) {
+  loadingDeck.value = true
   try {
     nextPage.value = 1
     hasMorePages.value = true
-    await ensureDeckDepth(15, 3)
+    await ensureDeckDepth(15, 3, expectedSeq, { forceFirstPage: true })
+    if (expectedSeq === deckLoadSeq) {
+      syncPinnedCards(rankedDeck.value, true)
+    }
   } finally {
-    deckInitialized.value = true
-    loadingDeck.value = false
+    if (expectedSeq === deckLoadSeq) {
+      deckInitialized.value = true
+      loadingDeck.value = false
+    }
   }
 }
 
-async function tryAutoJoinPendingInvite() {
+async function tryAutoJoinPendingInvite(): Promise<string | undefined> {
   const pending = localStorage.getItem('swiper:pendingJoinCode')
-  if (!pending || !session.value) return
+  if (!pending || !session.value) return undefined
   localStorage.removeItem('swiper:pendingJoinCode')
   try {
-    await handleJoinShared(pending)
+    const { data, error } = await supabase.rpc('join_shared_profile', {
+      p_invite_code: pending,
+    })
+    if (error) throw error
     showToast('Joined shared space!')
+    return data?.id ? String(data.id) : undefined
   } catch (e) {
     showToast(e instanceof Error ? e.message : 'Invalid invite link.', 'err')
+    return undefined
   }
 }
 
@@ -653,7 +709,7 @@ function maybeShowOnboarding() {
   showOnboarding.value = true
 }
 
-async function loadProfiles() {
+async function loadProfiles(preferredProfileId?: string) {
   if (!session.value) return
   const { data, error } = await supabase
     .from('profiles')
@@ -668,13 +724,40 @@ async function loadProfiles() {
 
   profiles.value = (data ?? []) as Profile[]
   const stored = localStorage.getItem('swiper:activeProfileId')
-  const match = profiles.value.find((p) => p.id === stored)
-  if (match) {
-    activeProfileId.value = match.id
-  } else if (profiles.value[0]) {
-    activeProfileId.value = profiles.value[0].id
+  const preferred = preferredProfileId
+    ? profiles.value.find((p) => p.id === preferredProfileId)
+    : undefined
+  const current = activeProfileId.value
+    ? profiles.value.find((p) => p.id === activeProfileId.value)
+    : undefined
+  const storedMatch = stored
+    ? profiles.value.find((p) => p.id === stored)
+    : undefined
+
+  const next = preferred ?? current ?? storedMatch ?? profiles.value[0]
+  activeProfileId.value = next ? next.id : ''
+}
+
+async function bootstrapSession() {
+  const uid = session.value?.user.id
+  if (!uid || bootstrappedUserId === uid) return
+  bootstrappedUserId = uid
+  loadingProfiles.value = true
+  loadingDeck.value = true
+  deckInitialized.value = false
+  try {
+    const joinedId = await tryAutoJoinPendingInvite()
+    if (bootstrappedUserId !== uid) return
+    await loadProfiles(joinedId)
+  } finally {
+    if (bootstrappedUserId === uid) {
+      loadingProfiles.value = false
+      if (!activeProfileId.value) {
+        loadingDeck.value = false
+        deckInitialized.value = true
+      }
+    }
   }
-  await tryAutoJoinPendingInvite()
 }
 
 function unsubscribeRealtime() {
@@ -778,9 +861,8 @@ async function fetchAllSwipesForPersonal(profileId: string): Promise<SwipeRecord
   return all
 }
 
-async function loadProfileData(profileId: string) {
-  if (!profileId || !session.value) return
-  undoStack.value = []
+async function loadProfileData(profileId: string, seq: number): Promise<boolean> {
+  if (!profileId || !session.value) return false
   localStorage.setItem('swiper:activeProfileId', profileId)
   try {
     const savedBoost = localStorage.getItem(`swiper:boosted:${profileId}`)
@@ -806,8 +888,9 @@ async function loadProfileData(profileId: string) {
       .select('*')
       .eq('profile_id', profileId)
 
-    members.value = (membersRes.data ?? []) as ProfileMember[]
-    const memberUserIds = members.value.map((m) => m.user_id)
+    if (seq !== profileLoadSeq) return false
+    const loadedMembers = (membersRes.data ?? []) as ProfileMember[]
+    const memberUserIds = loadedMembers.map((m) => m.user_id)
     if (!memberUserIds.includes(currentUserId.value)) {
       memberUserIds.push(currentUserId.value)
     }
@@ -822,6 +905,8 @@ async function loadProfileData(profileId: string) {
         .in('user_id', memberUserIds),
     ])
 
+    if (seq !== profileLoadSeq) return false
+    members.value = loadedMembers
     allSwipes.value = swipesList
     memberWeights.value = (weightsRes.data ?? []).map((w) =>
       normalizeWeights(w as Partial<TasteWeights> & { profile_id: string; user_id: string })
@@ -839,6 +924,7 @@ async function loadProfileData(profileId: string) {
         .eq('profile_id', myPersonalId),
     ])
 
+    if (seq !== profileLoadSeq) return false
     members.value = (membersRes.data ?? []) as ProfileMember[]
     allSwipes.value = swipesList
     memberWeights.value = (weightsRes.data ?? []).map((w) =>
@@ -847,7 +933,48 @@ async function loadProfileData(profileId: string) {
   }
 
   subscribeRealtime()
+  loadedProfileId.value = profileId
+  return true
+}
+
+async function activateProfile(id: string) {
+  const seq = ++profileLoadSeq
+  const dSeq = ++deckLoadSeq
+  forYouSeq++
+
+  loadingProfileData.value = true
+  loadingDeck.value = true
+  loadingMore.value = false
+  inFlightMoreSeq = null
+  catalog.value = []
+  pinnedCardKeys.value = []
+  nextPage.value = 1
+  hasMorePages.value = true
+  enrichingKeys.clear()
+  forYouCatalog.value = []
+  forYouLoadedForProfile.value = ''
+  forYouPage.value = 1
+  hasMoreForYou.value = true
+  loadingForYou.value = false
+  undoStack.value = []
+  members.value = []
+  allSwipes.value = []
+  memberWeights.value = []
+  unsubscribeRealtime()
+
+  const ok = await loadProfileData(id, seq)
+  if (seq === profileLoadSeq) {
+    loadingProfileData.value = false
+  }
+  if (!ok || seq !== profileLoadSeq) return
+
+  await loadCatalog(dSeq)
+  if (seq !== profileLoadSeq) return
+
   maybeShowOnboarding()
+  if (activeTab.value === 'picks' && mySwipes.value.length >= 20) {
+    void fetchForYouPool(true)
+  }
 }
 
 function buildSnapshot(item: MediaItem): MediaItem {
@@ -1214,10 +1341,7 @@ async function handleCreateShared(name: string) {
     p_name: name,
   })
   if (error) throw error
-  await loadProfiles()
-  if (data?.id) {
-    activeProfileId.value = data.id
-  }
+  await loadProfiles(data?.id)
 }
 
 async function handleJoinShared(code: string) {
@@ -1225,10 +1349,7 @@ async function handleJoinShared(code: string) {
     p_invite_code: code,
   })
   if (error) throw error
-  await loadProfiles()
-  if (data?.id) {
-    activeProfileId.value = data.id
-  }
+  await loadProfiles(data?.id)
 }
 
 async function handleRenameShared(profileId: string, name: string) {
@@ -1268,26 +1389,24 @@ async function handleRemoveMember(profileId: string, userId: string) {
 async function handleLeaveShared(profileId: string) {
   const uid = currentUserId.value
   if (!uid) return
+  const personalId = personalProfile.value?.id
   const { error } = await supabase
     .from('profile_members')
     .delete()
     .eq('profile_id', profileId)
     .eq('user_id', uid)
   if (error) throw error
-  await loadProfiles()
-  const personal = profiles.value.find((p) => p.type === 'personal')
-  if (personal) activeProfileId.value = personal.id
+  await loadProfiles(personalId)
 }
 
 async function handleDeleteShared(profileId: string) {
+  const personalId = personalProfile.value?.id
   const { error } = await supabase
     .from('profiles')
     .delete()
     .eq('id', profileId)
   if (error) throw error
-  await loadProfiles()
-  const personal = profiles.value.find((p) => p.type === 'personal')
-  if (personal) activeProfileId.value = personal.id
+  await loadProfiles(personalId)
 }
 
 async function handleCompleteOnboarding(payload: {
@@ -1333,10 +1452,22 @@ async function submitNewPassword() {
 }
 
 async function handleSignOut() {
+  profileLoadSeq++
+  deckLoadSeq++
+  forYouSeq++
+  bootstrappedUserId = null
+  inFlightMoreSeq = null
   unsubscribeRealtime()
   await supabase.auth.signOut()
   profiles.value = []
   activeProfileId.value = ''
+  loadedProfileId.value = ''
+  loadingProfiles.value = false
+  loadingProfileData.value = false
+  loadingDeck.value = false
+  loadingMore.value = false
+  loadingForYou.value = false
+  catalogMode.value = 'tmdb'
   allSwipes.value = []
   memberWeights.value = []
   members.value = []
@@ -1362,22 +1493,16 @@ function selectProfile(id: string) {
 }
 
 async function handleAuthenticated() {
-  await Promise.all([loadProfiles(), loadCatalog()])
+  if (!session.value) {
+    const { data } = await supabase.auth.getSession()
+    session.value = data.session
+  }
+  await bootstrapSession()
 }
 
-watch(activeProfileId, async (id) => {
+watch(activeProfileId, (id) => {
   if (id) {
-    pinnedCardKeys.value = []
-    forYouCatalog.value = []
-    forYouLoadedForProfile.value = ''
-    forYouPage.value = 1
-    hasMoreForYou.value = true
-    await loadProfileData(id)
-    syncPinnedCards(rankedDeck.value, true)
-    void ensureDeckDepth(12, 3)
-    if (activeTab.value === 'picks' && mySwipes.value.length >= 20) {
-      void fetchForYouPool(true)
-    }
+    void activateProfile(id)
   }
 })
 
@@ -1385,6 +1510,8 @@ watch(activeTab, (tab) => {
   if (
     tab === 'picks' &&
     session.value &&
+    !isProfileLoading.value &&
+    activeProfileId.value &&
     mySwipes.value.length >= 20 &&
     forYouLoadedForProfile.value !== activeProfileId.value
   ) {
@@ -1393,11 +1520,10 @@ watch(activeTab, (tab) => {
 })
 
 watch(mediaFilter, () => {
+  if (!session.value || isDeckLoading.value) return
   pinnedCardKeys.value = []
   syncPinnedCards(rankedDeck.value, true)
-  if (session.value) {
-    void ensureDeckDepth(10, 3)
-  }
+  void ensureDeckDepth(10, 3)
 })
 
 onMounted(async () => {
@@ -1417,22 +1543,20 @@ onMounted(async () => {
   authReady.value = true
 
   supabase.auth.onAuthStateChange((event, nextSession) => {
-    const hadSession = Boolean(session.value)
     session.value = nextSession
     if (event === 'PASSWORD_RECOVERY') {
       showPasswordReset.value = true
     }
-    if (nextSession && event === 'SIGNED_IN' && !hadSession) {
-      void loadProfiles()
-      void loadCatalog()
+    if (nextSession && event === 'SIGNED_IN') {
+      void bootstrapSession()
     } else if (!nextSession) {
+      bootstrappedUserId = null
       unsubscribeRealtime()
     }
   })
 
   if (session.value) {
-    await Promise.all([loadProfiles(), loadCatalog()])
-    maybeShowOnboarding()
+    await bootstrapSession()
   }
 })
 
@@ -1458,17 +1582,24 @@ onUnmounted(() => {
       <div class="relative min-w-0">
         <button
           type="button"
-          class="flex items-center gap-1.5 rounded-full border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-2.5 text-xs font-semibold text-white transition hover:bg-zinc-800"
+          :disabled="loadingProfiles && !activeProfile"
+          class="flex items-center gap-1.5 rounded-full border border-white/10 bg-zinc-900 py-1.5 pl-2.5 pr-2.5 text-xs font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-80"
           @click="showSwitcher = !showSwitcher"
         >
-          <Users
-            v-if="activeProfile?.type === 'shared'"
-            class="h-3.5 w-3.5 shrink-0 text-emerald-400"
-          />
-          <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
-          <span class="max-w-[84px] truncate sm:max-w-[130px]">{{
-            activeProfile?.name ?? 'Profile'
-          }}</span>
+          <template v-if="loadingProfiles && !activeProfile">
+            <span class="h-3.5 w-3.5 shrink-0 animate-pulse rounded-full bg-white/10" />
+            <span class="h-3.5 w-16 animate-pulse rounded-full bg-white/10" />
+          </template>
+          <template v-else>
+            <Users
+              v-if="activeProfile?.type === 'shared'"
+              class="h-3.5 w-3.5 shrink-0 text-emerald-400"
+            />
+            <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span class="max-w-[84px] truncate sm:max-w-[130px]">{{
+              activeProfile?.name ?? 'Profile'
+            }}</span>
+          </template>
           <ChevronDown class="h-3.5 w-3.5 shrink-0 text-zinc-400" />
         </button>
 
@@ -1600,7 +1731,7 @@ onUnmounted(() => {
         :deck="displayedDeck"
         :can-undo="undoStack.length > 0"
         :catalog-mode="catalogMode"
-        :loading="loadingDeck"
+        :loading="isDeckLoading"
         :loading-more="loadingMore"
         :has-more-pages="hasMorePages"
         :initialized="deckInitialized"
@@ -1612,12 +1743,13 @@ onUnmounted(() => {
       />
 
       <RecommendationsView
-        v-else-if="activeTab === 'picks' && activeProfile"
+        v-else-if="activeTab === 'picks'"
         :active-profile="activeProfile"
         :deck="forYouDeck"
         :all-swipes="allSwipes"
         :member-weights="memberWeights"
         :swipe-count="mySwipes.length"
+        :loading="isProfileLoading"
         :loading-more="loadingForYou"
         :has-more-pages="hasMoreForYou"
         @swipe="handleSwipe"
@@ -1627,13 +1759,14 @@ onUnmounted(() => {
       />
 
       <WatchlistView
-        v-else-if="activeTab === 'library' && activeProfile"
+        v-else-if="activeTab === 'library'"
         :active-profile="activeProfile"
         :my-swipes="mySwipes"
         :all-swipes="allSwipes"
         :current-user-id="currentUserId"
         :member-count="members.length"
         :members="members"
+        :loading="isProfileLoading"
         @remove-swipe="handleRemoveSwipe"
         @update-swipe="handleUpdateSwipeAction"
       />
@@ -1652,6 +1785,7 @@ onUnmounted(() => {
         :active-weights="myWeights"
         :all-swipes="allSwipes"
         :swipe-count="mySwipes.length"
+        :loading="isProfileLoading"
         @select="selectProfile"
         @update-display-name="handleUpdateDisplayName"
         @create-shared="handleCreateShared"

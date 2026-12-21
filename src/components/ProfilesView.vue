@@ -32,6 +32,7 @@ const props = defineProps<{
   activeWeights: TasteWeights | null
   allSwipes: SwipeRecord[]
   swipeCount: number
+  loading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -288,12 +289,33 @@ async function copyCode(code: string) {
           </h3>
         </div>
         <div
+          v-if="!loading"
           class="rounded-full bg-white/5 px-3 py-1 text-xs font-medium text-zinc-300"
         >
           {{ swipeCount }} swipes
         </div>
+        <div
+          v-else
+          class="h-6 w-16 animate-pulse rounded-full bg-white/10"
+        />
       </div>
 
+      <div v-if="loading" class="mt-4 space-y-3">
+        <div v-for="n in 3" :key="n" class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <div class="h-3 w-20 animate-pulse rounded bg-white/10" />
+            <div class="h-3 w-8 animate-pulse rounded bg-white/8" />
+          </div>
+          <div class="h-1.5 w-full animate-pulse rounded-full bg-zinc-800" />
+        </div>
+        <div class="flex flex-wrap gap-1.5 pt-1">
+          <div class="h-5 w-20 animate-pulse rounded-full bg-white/10" />
+          <div class="h-5 w-24 animate-pulse rounded-full bg-white/10" />
+          <div class="h-5 w-16 animate-pulse rounded-full bg-white/10" />
+        </div>
+      </div>
+
+      <template v-else>
       <div v-if="topGenres.length > 0" class="mt-4 space-y-2.5">
         <div
           v-for="g in topGenres"
@@ -359,6 +381,7 @@ async function copyCode(code: string) {
           #{{ k.label }}
         </span>
       </div>
+      </template>
     </section>
 
     <!-- Profiles list -->
@@ -366,6 +389,20 @@ async function copyCode(code: string) {
       <h3 class="px-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
         Your Profile &amp; Shared Spaces
       </h3>
+
+      <template v-if="loading && profiles.length === 0">
+        <div
+          v-for="n in 2"
+          :key="n"
+          class="flex items-center gap-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-3.5"
+        >
+          <div class="h-10 w-10 shrink-0 animate-pulse rounded-xl bg-white/10" />
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="h-3.5 w-32 animate-pulse rounded bg-white/12" />
+            <div class="h-2.5 w-44 animate-pulse rounded bg-white/8" />
+          </div>
+        </div>
+      </template>
 
       <button
         v-for="profile in profiles"
@@ -451,7 +488,17 @@ async function copyCode(code: string) {
 
     <!-- Members in active shared profile -->
     <section
-      v-if="activeProfile?.type === 'shared' && members.length > 0"
+      v-if="activeProfile?.type === 'shared' && loading && members.length === 0"
+      class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
+    >
+      <div class="h-3 w-36 animate-pulse rounded bg-white/10" />
+      <div class="flex flex-wrap gap-2">
+        <div class="h-6 w-20 animate-pulse rounded-full bg-white/10" />
+        <div class="h-6 w-24 animate-pulse rounded-full bg-white/10" />
+      </div>
+    </section>
+    <section
+      v-else-if="activeProfile?.type === 'shared' && members.length > 0"
       class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
     >
       <div class="flex items-center justify-between gap-2">

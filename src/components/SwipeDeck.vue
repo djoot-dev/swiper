@@ -48,7 +48,7 @@ const loadingLabel = computed(() => {
 })
 
 function triggerAction(action: SwipeAction) {
-  if (!topCard.value) return
+  if (showSkeleton.value || !topCard.value) return
   emit('swipe', topCard.value, action)
 }
 
@@ -57,6 +57,12 @@ function onKeyDown(e: KeyboardEvent) {
     e.target instanceof HTMLInputElement ||
     e.target instanceof HTMLTextAreaElement
   ) {
+    return
+  }
+  if (showSkeleton.value) return
+  if ((e.key === 'z' || e.key === 'Z') && props.canUndo) {
+    e.preventDefault()
+    emit('undo')
     return
   }
   if (!topCard.value) return
@@ -72,9 +78,6 @@ function onKeyDown(e: KeyboardEvent) {
   } else if (e.key === 'ArrowDown') {
     e.preventDefault()
     triggerAction('skip')
-  } else if ((e.key === 'z' || e.key === 'Z') && props.canUndo) {
-    e.preventDefault()
-    emit('undo')
   }
 }
 
@@ -223,7 +226,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
       <div class="flex items-center justify-center gap-3.5 sm:gap-4">
         <button
           type="button"
-          :disabled="!canUndo"
+          :disabled="showSkeleton || !canUndo"
           class="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-zinc-900 text-zinc-300 shadow-lg transition hover:bg-zinc-800 active:scale-90 disabled:opacity-30"
           aria-label="Undo last swipe"
           title="Undo (Z)"
@@ -234,7 +237,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
         <button
           type="button"
-          :disabled="!topCard"
+          :disabled="showSkeleton || !topCard"
           class="flex h-14 w-14 items-center justify-center rounded-full border border-rose-500/30 bg-rose-500/10 text-rose-400 shadow-lg transition hover:bg-rose-500/20 active:scale-90 disabled:opacity-30"
           aria-label="Dislike"
           title="Seen & Disliked (←)"
@@ -245,7 +248,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
         <button
           type="button"
-          :disabled="!topCard"
+          :disabled="showSkeleton || !topCard"
           class="flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-300 shadow-lg transition hover:bg-amber-500/20 active:scale-90 disabled:opacity-30"
           aria-label="Haven't seen (snooze 30 days)"
           title="Haven't Seen · Snooze 30 days (↓)"
@@ -256,7 +259,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
         <button
           type="button"
-          :disabled="!topCard"
+          :disabled="showSkeleton || !topCard"
           class="flex h-12 w-12 items-center justify-center rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-300 shadow-lg transition hover:bg-sky-500/20 active:scale-90 disabled:opacity-30"
           aria-label="Want to watch"
           title="Want to Watch (↑)"
@@ -267,7 +270,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
         <button
           type="button"
-          :disabled="!topCard"
+          :disabled="showSkeleton || !topCard"
           class="flex h-14 w-14 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shadow-lg transition hover:bg-emerald-500/20 active:scale-90 disabled:opacity-30"
           aria-label="Like"
           title="Seen & Liked (→)"
@@ -280,7 +283,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
       <p class="text-[11px] text-zinc-500">
         ← Dislike · ↓ Unseen · ↑ Watchlist · → Like
         <span
-          v-if="catalogMode === 'mock'"
+          v-if="initialized && !loading && catalogMode === 'mock'"
           class="ml-1.5 rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400"
         >
           Mock catalog
