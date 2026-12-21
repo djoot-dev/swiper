@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { motion } from 'motion-v'
 import {
   Star,
@@ -98,47 +98,81 @@ const cardStyle = computed(() => {
 let startX = 0
 let startY = 0
 let moved = false
+let activePointerId: number | null = null
+const isExiting = ref(false)
+const exitOffset = ref({ x: 0, y: 0 })
+
+function cleanupWindowListeners() {
+  window.removeEventListener('pointermove', onWindowPointerMove)
+  window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('pointercancel', onWindowPointerCancel)
+  activePointerId = null
+}
 
 function onPointerDown(e: PointerEvent) {
-  if (!props.isTop || showDetails.value) return
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  if (!props.isTop || showDetails.value || isExiting.value) return
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  cleanupWindowListeners()
+  activePointerId = e.pointerId
   startX = e.clientX
   startY = e.clientY
   moved = false
   isDragging.value = true
+  window.addEventListener('pointermove', onWindowPointerMove)
+  window.addEventListener('pointerup', onWindowPointerUp)
+  window.addEventListener('pointercancel', onWindowPointerCancel)
 }
 
-function onPointerMove(e: PointerEvent) {
-  if (!isDragging.value || !props.isTop) return
+function onWindowPointerMove(e: PointerEvent) {
+  if (e.pointerId !== activePointerId || !isDragging.value) return
   const dx = e.clientX - startX
   const dy = e.clientY - startY
   if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
   dragOffset.value = { x: dx, y: dy }
 }
 
-function onPointerUp(e: PointerEvent) {
-  if (!isDragging.value || !props.isTop) return
+function onWindowPointerCancel(e: PointerEvent) {
+  if (e.pointerId !== activePointerId) return
+  cleanupWindowListeners()
   isDragging.value = false
-  const target = e.currentTarget as HTMLElement
-  if (target.hasPointerCapture(e.pointerId)) {
-    target.releasePointerCapture(e.pointerId)
-  }
+  dragOffset.value = { x: 0, y: 0 }
+}
+
+function onWindowPointerUp(e: PointerEvent) {
+  if (e.pointerId !== activePointerId) return
+  cleanupWindowListeners()
+  isDragging.value = false
 
   const { x, y } = dragOffset.value
   const thresholdX = 95
   const thresholdY = 95
 
+  let action: SwipeAction | null = null
   if (Math.abs(x) >= Math.abs(y) && Math.abs(x) > thresholdX) {
-    emit('swipe', x > 0 ? 'like' : 'dislike')
+    action = x > 0 ? 'like' : 'dislike'
   } else if (Math.abs(y) > Math.abs(x) && Math.abs(y) > thresholdY) {
-    emit('swipe', y < 0 ? 'watchlist' : 'skip')
-  } else if (!moved) {
+    action = y < 0 ? 'watchlist' : 'skip'
+  }
+
+  if (action) {
+    isExiting.value = true
+    exitOffset.value = {
+      x: action === 'like' ? 420 : action === 'dislike' ? -420 : 0,
+      y: action === 'watchlist' ? -460 : action === 'skip' ? 420 : 0,
+    }
+    emit('swipe', action)
+    return
+  }
+
+  if (!moved) {
     // Clean tap toggles details
     showDetails.value = true
   }
 
   dragOffset.value = { x: 0, y: 0 }
 }
+
+onUnmounted(cleanupWindowListeners)
 
 const animateState = computed(() => {
   if (props.isTop) {
@@ -163,12 +197,13 @@ const animateState = computed(() => {
 <template>
   <motion.div
     class="absolute inset-0 select-none touch-none"
+    :class="isExiting ? 'pointer-events-none' : ''"
     :style="{ zIndex: 20 - stackIndex }"
     :initial="{ scale: 0.92, opacity: 0, y: 24 }"
     :animate="animateState"
     :exit="{
-      x: dragOffset.x > 40 ? 420 : dragOffset.x < -40 ? -420 : 0,
-      y: dragOffset.y < -40 ? -460 : dragOffset.y > 40 ? 420 : 0,
+      x: exitOffset.x,
+      y: exitOffset.y,
       opacity: 0,
       scale: 0.92,
       transition: { duration: 0.22 },
@@ -179,9 +214,6 @@ const animateState = computed(() => {
         : { type: 'spring', stiffness: 320, damping: 28 }
     "
     @pointerdown="onPointerDown"
-    @pointermove="onPointerMove"
-    @pointerup="onPointerUp"
-    @pointercancel="onPointerUp"
   >
     <div
       class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl shadow-black/70"
