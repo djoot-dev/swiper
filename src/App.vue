@@ -220,20 +220,20 @@ const forYouDeck = computed(() => {
 })
 
 function getTasteHints() {
-  const fromAffinity = getTopAffinityGenres(mySwipes.value, 3)
+  const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
   const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
-  const excludeGenres = getDislikedGenres(mySwipes.value, genres, 3)
-  const seedMovies = getTopSeedSwipes(mySwipes.value, 'movie', 10).map((s) => s.id)
-  const seedTv = getTopSeedSwipes(mySwipes.value, 'tv', 10).map((s) => s.id)
+  const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
+  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10).map((s) => s.id)
+  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10).map((s) => s.id)
   return { genres, excludeGenres, seedMovies, seedTv }
 }
 
 function getForYouHints() {
-  const fromAffinity = getTopAffinityGenres(mySwipes.value, 3)
+  const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
   const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
-  const excludeGenres = getDislikedGenres(mySwipes.value, genres, 3)
-  const seedMovies = getTopSeedSwipes(mySwipes.value, 'movie', 10)
-  const seedTv = getTopSeedSwipes(mySwipes.value, 'tv', 10)
+  const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
+  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10)
+  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10)
   const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
   return { genres, excludeGenres, seedMovies, seedTv, excludeKeys }
 }

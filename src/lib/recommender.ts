@@ -255,13 +255,40 @@ function normalizeLegacyWeights(w: TasteWeights): AffinityMaps {
   }
 }
 
+function buildBlendedAffinityAndGenreCounts(
+  swipes: SwipeRecord[],
+  nowMs: number
+): { affinity: AffinityMaps; genreCounts: Record<string, number> } {
+  const byUser = new Map<string, SwipeRecord[]>()
+  for (const s of swipes) {
+    const list = byUser.get(s.user_id)
+    if (list) list.push(s)
+    else byUser.set(s.user_id, [s])
+  }
+
+  const profiles: AffinityMaps[] = []
+  const genreCounts: Record<string, number> = {}
+
+  for (const userSwipes of byUser.values()) {
+    const ratedCount = userSwipes.filter((s) => s.action !== 'skip').length
+    if (ratedCount === 0) continue
+    const { affinity, genreStats } = buildUserAffinity(userSwipes, nowMs)
+    profiles.push(affinity)
+    for (const [g, stat] of Object.entries(genreStats)) {
+      genreCounts[g] = (genreCounts[g] ?? 0) + stat.rawCount
+    }
+  }
+
+  return { affinity: blendAffinities(profiles), genreCounts }
+}
+
 export function getTopAffinityGenres(
   swipes: SwipeRecord[],
   limit = 3
 ): string[] {
-  const { affinity, genreStats } = buildUserAffinity(swipes, Date.now())
+  const { affinity, genreCounts } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
   return Object.entries(affinity.genres)
-    .filter(([g, score]) => score > 0.12 && (genreStats[g]?.rawCount ?? 0) >= 3)
+    .filter(([g, score]) => score > 0.12 && (genreCounts[g] ?? 0) >= 3)
     .sort((a, b) => b[1] - a[1])
     .slice(0, limit)
     .map(([g]) => g)
@@ -277,27 +304,23 @@ export function getDislikedGenres(
     protectedSet.add('Romance')
     protectedSet.add('Comedy')
   }
-  const { affinity, genreStats } = buildUserAffinity(swipes, Date.now())
+  const { affinity, genreCounts } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
   return Object.entries(affinity.genres)
     .filter(
       ([g, score]) =>
         !protectedSet.has(g) &&
         score <= -0.35 &&
-        (genreStats[g]?.rawCount ?? 0) >= 5
+        (genreCounts[g] ?? 0) >= 5
     )
     .sort((a, b) => a[1] - b[1])
     .slice(0, limit)
     .map(([g]) => g)
 }
 
-/**
- * Selects a diverse mix of positive seed titles (half recent likes, half older high-rated distinct-genre likes)
- * so TMDB /recommendations isn't stuck on the user's last 8 swipes.
- */
-export function getTopSeedSwipes(
+function getSingleUserSeeds(
   swipes: SwipeRecord[],
   mediaType: MediaType,
-  limit = 10
+  limit: number
 ): Array<{ id: number; title: string }> {
   const liked = swipes.filter(
     (s) => s.media_type === mediaType && s.action === 'like' && s.media_snapshot?.title
@@ -343,6 +366,103 @@ export function getTopSeedSwipes(
   for (const s of byRating) {
     if (picked.length >= limit) break
     push(s)
+  }
+
+  return picked
+}
+
+/**
+ * Selects a diverse mix of positive seed titles.
+ * - Solo profile: half recent likes, half older high-rated distinct-genre likes.
+ * - Shared space: prioritizes mutual positive titles (up to half the budget),
+ *   then round-robins across each member's diverse seeds so everyone is represented.
+ */
+export function getTopSeedSwipes(
+  swipes: SwipeRecord[],
+  mediaType: MediaType,
+  limit = 10
+): Array<{ id: number; title: string }> {
+  const positiveByUser = new Map<string, SwipeRecord[]>()
+  for (const s of swipes) {
+    if (s.media_type !== mediaType || !s.media_snapshot?.title) continue
+    if (s.action !== 'like' && s.action !== 'watchlist') continue
+    const list = positiveByUser.get(s.user_id)
+    if (list) list.push(s)
+    else positiveByUser.set(s.user_id, [s])
+  }
+
+  const userEntries = [...positiveByUser.entries()]
+  if (userEntries.length <= 1) {
+    return getSingleUserSeeds(userEntries[0]?.[1] ?? [], mediaType, limit)
+  }
+
+  const mutualStats = new Map<
+    number,
+    { title: string; count: number; likeCount: number; voteAvg: number }
+  >()
+  const seenUserTitle = new Set<string>()
+
+  for (const [userId, list] of userEntries) {
+    for (const s of list) {
+      const k = `${userId}:${s.tmdb_id}`
+      if (seenUserTitle.has(k)) continue
+      seenUserTitle.add(k)
+      const cur = mutualStats.get(s.tmdb_id)
+      const isLike = s.action === 'like' ? 1 : 0
+      if (cur) {
+        cur.count += 1
+        cur.likeCount += isLike
+      } else {
+        mutualStats.set(s.tmdb_id, {
+          title: s.media_snapshot.title,
+          count: 1,
+          likeCount: isLike,
+          voteAvg: s.media_snapshot.vote_average ?? 0,
+        })
+      }
+    }
+  }
+
+  const picked: Array<{ id: number; title: string }> = []
+  const usedIds = new Set<number>()
+  const push = (id: number, title: string) => {
+    if (usedIds.has(id) || picked.length >= limit) return
+    usedIds.add(id)
+    picked.push({ id, title })
+  }
+
+  // 1. Prioritize mutual positive titles (up to half the budget so individual tastes also seed)
+  const mutualQuota = Math.ceil(limit / 2)
+  const mutualRanked = [...mutualStats.entries()]
+    .filter(([, info]) => info.count >= 2)
+    .sort(
+      (a, b) =>
+        b[1].count - a[1].count ||
+        b[1].likeCount - a[1].likeCount ||
+        b[1].voteAvg - a[1].voteAvg
+    )
+  for (const [id, info] of mutualRanked) {
+    if (picked.length >= mutualQuota) break
+    push(id, info.title)
+  }
+
+  // 2. Round-robin diverse seeds across members so heavy swipers don't crowd out partners
+  const perUserSeeds = userEntries.map(([, list]) => getSingleUserSeeds(list, mediaType, limit))
+  let round = 0
+  while (picked.length < limit) {
+    let addedAny = false
+    for (const seeds of perUserSeeds) {
+      if (picked.length >= limit) break
+      if (round < seeds.length) {
+        const seed = seeds[round]
+        if (!usedIds.has(seed.id)) {
+          push(seed.id, seed.title)
+          addedAny = true
+        }
+      }
+    }
+    round += 1
+    if (!addedAny && perUserSeeds.every((s) => round >= s.length)) break
   }
 
   return picked
@@ -427,27 +547,10 @@ export function buildRankedDeck(params: {
   const nowMs = Date.now()
 
   // Prefer normalized Bayesian lift computed directly from swipes; fall back to tanh-normalized weights
-  const profiles: AffinityMaps[] = []
-  if (allSwipes.length > 0) {
-    const byUser = new Map<string, SwipeRecord[]>()
-    for (const s of allSwipes) {
-      const list = byUser.get(s.user_id)
-      if (list) list.push(s)
-      else byUser.set(s.user_id, [s])
-    }
-    for (const userSwipes of byUser.values()) {
-      const ratedCount = userSwipes.filter((s) => s.action !== 'skip').length
-      if (ratedCount > 0) {
-        profiles.push(buildUserAffinity(userSwipes, nowMs).affinity)
-      }
-    }
-  } else {
-    for (const w of memberWeights) {
-      profiles.push(normalizeLegacyWeights(w))
-    }
-  }
-
-  const blended = blendAffinities(profiles)
+  const blended =
+    allSwipes.length > 0
+      ? buildBlendedAffinityAndGenreCounts(allSwipes, nowMs).affinity
+      : blendAffinities(memberWeights.map(normalizeLegacyWeights))
   const hasSignals =
     Object.values(blended.genres).some((v) => Math.abs(v) > 0.05) ||
     Object.values(blended.keywords).some((v) => Math.abs(v) > 0.05) ||
