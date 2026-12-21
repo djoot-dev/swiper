@@ -28,6 +28,7 @@ export interface MediaItem {
   enriched?: boolean
   recommended_by?: string[]
   consensus_count?: number
+  semantic_score?: number
 }
 
 export interface ScoredMediaItem extends MediaItem {

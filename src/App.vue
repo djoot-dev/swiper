@@ -251,11 +251,15 @@ function mergeForYouItems(incoming: MediaItem[]) {
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, item)
-    } else if ((item.consensus_count ?? 0) > (existing.consensus_count ?? 0)) {
+    } else if (
+      (item.consensus_count ?? 0) > (existing.consensus_count ?? 0) ||
+      (item.semantic_score ?? 0) > (existing.semantic_score ?? 0)
+    ) {
       byKey.set(key, {
         ...existing,
-        consensus_count: item.consensus_count,
+        consensus_count: Math.max(existing.consensus_count ?? 0, item.consensus_count ?? 0),
         recommended_by: item.recommended_by ?? existing.recommended_by,
+        semantic_score: Math.max(existing.semantic_score ?? 0, item.semantic_score ?? 0) || undefined,
       })
     }
   }

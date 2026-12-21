@@ -694,6 +694,15 @@ export function buildRankedDeck(params: {
       score += Math.min(consensusCount, 5) * 1.4
     }
 
+    // 5b. Semantic vector similarity bonus (pgvector / Gemini embeddings)
+    const semanticScore =
+      typeof item.semantic_score === 'number' && Number.isFinite(item.semantic_score)
+        ? item.semantic_score
+        : 0
+    if (semanticScore > 0.55) {
+      score += Math.min(1, (semanticScore - 0.55) / 0.35) * 3.0
+    }
+
     // 6. Explicit Vibe Picker boost
     if (boostedGenres.length > 0) {
       const matchesRomCom =
@@ -739,6 +748,8 @@ export function buildRankedDeck(params: {
             : `Features ${top.name}`
     } else if (matchedStudios.length > 0) {
       reason = `From ${matchedStudios[0].name}`
+    } else if (semanticScore >= 0.72) {
+      reason = 'Similar vibe to your favorites'
     } else if (matchedKeywords.length > 0) {
       const vibes = matchedKeywords.slice(0, 2).map((x) => x.k)
       reason = `Vibe: ${vibes.join(' · ')}`
