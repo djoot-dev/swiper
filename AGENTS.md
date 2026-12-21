@@ -7,8 +7,8 @@ Project guide and conventions for AI coding agents working in **Swiper**.
 **Swiper** is a mobile-first PWA for discovering movies and TV series through 4-way Tinder-style swiping, with a personalized recommendation engine and shared movie-night spaces.
 
 - **Frontend:** Vite 8 + Vue 3 (Composition API, `<script setup>`) + TypeScript + Tailwind CSS v4 + `motion-v` v2 + `lucide-vue-next`
-- **Backend:** Supabase (Auth, Postgres + RLS, Realtime, Edge Functions)
-- **External Data:** TMDB v3 API proxied through Supabase Edge Function `tmdb-proxy` (with local fallback catalog in `src/lib/mockCatalog.ts`)
+- **Backend:** Supabase (Auth, Postgres + RLS + `pgvector`, Realtime, Edge Functions)
+- **External Data:** TMDB v3 API proxied through Supabase Edge Function `tmdb-proxy` (with local fallback catalog in `src/lib/mockCatalog.ts`) + Gemini `gemini-embedding-001` (768-d) semantic embeddings stored in `public.media_cache`
 - **Hosting:** Cloudflare Pages/Workers auto-deploys pushes to `main` → `https://swiper.kartin.space`
 - **Package Manager:** Bun
 
@@ -17,20 +17,23 @@ Project guide and conventions for AI coding agents working in **Swiper**.
 ```bash
 bun install           # Install dependencies
 bun run dev           # Start Vite dev server
+bun test              # Run unit tests (src/lib/recommender.test.ts)
 bun run typecheck     # Run vue-tsc --noEmit
 bun run build         # Production build (Vite 8 / Rolldown)
 bun run preview       # Preview production build
 ```
 
-Always run `bun run typecheck && bun run build` before committing changes.
+Always run `bun test && bun run typecheck && bun run build` before committing changes.
 
 ## Key Constraints & Gotchas
 
 - **TypeScript version:** Keep `typescript` pinned to `^5.9.3`. `vue-tsc@3.4.3` still imports `typescript/lib/tsc`, which was removed in TypeScript 7.x.
-- **Secrets:** Never commit `.env.local` or TMDB API keys. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` belong in client env vars. `TMDB_API_KEY` / `TMDB_READ_TOKEN` live strictly in Supabase Edge Function secrets.
+- **Secrets:** Never commit `.env.local` or TMDB/Gemini API keys. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` belong in client env vars. `TMDB_API_KEY` / `TMDB_READ_TOKEN` / `GEMINI_API_KEY` live strictly in Supabase Edge Function secrets.
 - **PostgREST 1,000-row cap:** Users quickly exceed 1,000 swipes across shared spaces. Always paginate swipe reads using `.range()` (`fetchAllSwipesForShared`, `fetchAllSwipesForPersonal` in `src/App.vue`).
 - **RLS inner-join trap:** In shared spaces, **do NOT inner-join `profiles`** (`profiles!inner(type)`) when reading `swipes` or `taste_weights`. `public.profiles` RLS hides co-members' personal profile rows, so an inner join silently drops all partner data. Rely on the co-member RLS `SELECT` policies on `swipes` and `taste_weights` directly.
-- **Edge Function sync:** Supabase deploys are separate from Cloudflare deploys. Whenever editing `supabase/functions/tmdb-proxy/index.ts`, also redeploy it to Supabase project `nmfuyldsocydurfqxina`.
+- **TMDB `/discover` language filter:** TMDB has no `without_original_language` param. For `non-en` filtering, `tmdb-proxy` uses a pipe-separated `with_original_language` list of major non-English languages and `matchesDiscoveryFilters` filters client-side.
+- **Edge Function sync:** Supabase deploys are separate from Cloudflare deploys. Whenever editing `supabase/functions/tmdb-proxy/index.ts`, also redeploy it to Supabase project `nmfuyldsocydurfqxina` (keep `verify_jwt: true`).
+- **Migrations:** Schema, RLS policies, indexes, and RPCs are version-controlled under `supabase/migrations/`.
 
 ## Architecture
 
@@ -38,9 +41,10 @@ Always run `bun run typecheck && bun run build` before committing changes.
 - Every user has **one personal profile** (`type = 'personal'`, auto-created on signup via DB trigger).
 - **All writes** (`swipes`, `taste_weights`, undo, reset skips, vibe boosts) **always target the user's personal `profile_id`**.
 - **Shared spaces** (`type = 'shared'`) are live lenses over their members' personal profiles—zero duplicate swipes. Entering a shared space immediately computes:
-  - **Mutual Matches** (`both_watchlist` = *Watch together*, `recommend` = *Partner loved it*, `both_loved` = *Both loved*)
+  - **Mutual Matches** (`both_watchlist` = *Watch together*, `recommend` = *Partner loved it*, `both_loved` = *Both loved*) with participant breakdown and a **"Pick for us"** roulette modal
   - **Blended Taste Engine & `For You` picks**
   - **Realtime match alerts** listening on `public.swipes`
+  - Host controls: rename space, regenerate invite code (`public.regenerate_invite_code`), remove member, delete space; shareable `?join=CODE` deep links
 - Private RLS helper functions live in the non-exposed `private` schema (`is_profile_member`, `is_profile_owner`, `shares_space_with_user`, `is_personal_profile_of_co_member`).
 
 ### Swipe Actions & Recommendation Engine
@@ -49,21 +53,35 @@ Always run `bun run typecheck && bun run build` before committing changes.
   - `watchlist` (Up): `+1.0` weight
   - `dislike` (Left): `-1.5` weight
   - `skip` (Down / Unseen): `0` weight, **30-day snooze** (`SKIP_SNOOZE_MS` in `src/App.vue`) so titles can resurface later
-- Client scoring (`src/lib/recommender.ts`) weights: directors/creators (`×1.4`), genres (`×1.0`), real TMDB keywords (`×0.75`), cast (`×0.55`), original language (`×0.35`), release decade (`×0.35`), plus a shared-space partner boost (`+3.5`). Every 3rd slot is a high-rated wildcard/explore pick.
+- Client scoring (`src/lib/recommender.ts`):
+  - Bayesian-smoothed lift affinity with 120-day recency decay across genres, keywords, directors/creators, writers, cast, studios/networks, original language, and release decade
+  - Bayesian `vote_count` rating smoothing, strong-genre veto penalty, multi-seed TMDB consensus bonus, `pgvector` semantic similarity bonus (`semantic_score`), vibe boosts, and shared-space partner boost (`+3.5`)
+  - Every 3rd slot is a high-rated wildcard/explore pick (respecting negative tastes)
+  - `getTasteSummary` powers the taste breakdown card in `ProfilesView.vue` (blended in shared spaces)
 - **TMDB Proxy (`supabase/functions/tmdb-proxy/index.ts`):**
-  - Blends popular `/discover`, genre/vibe-filtered `/discover` (including explicit `Rom-Com` `10749,35`), rotating diverse genre buckets so cold-start decks aren't all blockbusters, and seed-based `/{movie|tv}/{id}/recommendations`.
-  - `action: "enrich"` calls TMDB `/{movie|tv}/{id}?append_to_response=keywords,credits` to fetch real keywords, directors/creators, top 5 cast, runtime, and language.
+  - Default discover pool: blends popular `/discover`, genre/vibe & filter-tuned `/discover` (era, runtime, language, streaming providers), rotating diverse genre buckets, rotated seed recommendations, and `pgvector` semantic matches (`match_media_by_seeds`)
+  - `action: "for_you"`: consensus seed recommendations + filtered discover supplement + semantic retrieval hydrated from `media_cache`
+  - `action: "search"`: TMDB `search/multi` / `search/movie` / `search/tv` hydrated from `media_cache`
+  - `action: "details"`: full metadata + YouTube `trailerKey` + regional `watch/providers` + `imdbId` (with cache write-through and Gemini embedding generation if missing)
+  - `action: "enrich"`: batch enrichment (`keywords`, `credits`, `networks`, `production_companies`, `runtime`, `vote_count`) + Gemini embeddings
+  - `action: "embed_backfill"`: backfills missing `media_cache.embedding` vectors
 
 ### Key Files
-- `src/App.vue` — App shell, auth gate, Live-Lens data loading, pagination, Realtime matches, background enrichment, header/tab navigation
-- `src/lib/recommender.ts` — Taste weights, shared-space blending, deck ranking, reason tags
-- `src/lib/tmdb.ts` — Client wrapper for `tmdb-proxy` with mock fallback
-- `src/components/SwipeCard.vue` / `SwipeDeck.vue` — `motion-v` drag/spring card stack and detail drawer
-- `src/components/RecommendationsView.vue` — **For You** grid (unlocks at 20 swipes)
-- `src/components/WatchlistView.vue` — **Matches** (with match-rule filters), **Watchlist**, and **Liked**
-- `src/components/ProfilesView.vue` — Active taste stats, profile switcher, create/join/leave/delete shared spaces
-- `src/components/VibePickerModal.vue` — Quick genre/vibe booster that immediately refetches TMDB
-- `supabase/functions/tmdb-proxy/index.ts` — TMDB proxy and metadata enricher
+- `src/App.vue` — App shell, auth gate, Live-Lens data loading, pagination, Realtime matches, undo/rollback + toasts, `?join=` deep link, password recovery, onboarding
+- `src/lib/recommender.ts` — Bayesian affinity, shared-space blending, consensus seeding, `getTasteSummary`, `matchesDiscoveryFilters`, deck ranking
+- `src/lib/recommender.test.ts` — Unit tests run with `bun test`
+- `src/lib/tmdb.ts` — Client wrapper for `tmdb-proxy` (discover, for_you, search, details with session cache, enrich) + mock fallback
+- `src/components/SwipeCard.vue` / `SwipeDeck.vue` — `motion-v` drag/spring card stack and detail drawer (with lazy trailer/streaming load)
+- `src/components/MediaDetailModal.vue` — Reusable detail sheet (trailer, IMDb/TMDB links, streaming providers, writers, studios, cast, 1-tap actions)
+- `src/components/SearchModal.vue` — Debounced TMDB search to log already-seen titles
+- `src/components/RecommendationsView.vue` — **For You** grid & shelves (unlocks at 20 swipes)
+- `src/components/WatchlistView.vue` — **Matches** (participants + "Pick for us" roulette), **Watchlist** (1-tap "Watched ✓"), **Liked**, search/filter/sort
+- `src/components/ProfilesView.vue` — Blended taste summary, profile switcher, shareable invite links, create/join/rename/regenerate/remove/leave/delete spaces
+- `src/components/VibePickerModal.vue` — Genre boosts + era, runtime, language, and streaming provider filters
+- `src/components/OnboardingModal.vue` — First-run setup (display name + starter vibes)
+- `public/sw.js` — PWA service worker (caches app shell & TMDB posters; bypasses Supabase)
+- `supabase/migrations/` — Version-controlled Postgres schema, RLS policies, indexes, and RPCs
+- `supabase/functions/tmdb-proxy/index.ts` — TMDB proxy, metadata enricher, search/details, and Gemini embedding pipeline
 
 ## UI & Design Conventions
 

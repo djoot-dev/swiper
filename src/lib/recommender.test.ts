@@ -1,0 +1,231 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  applySwipeToWeights,
+  buildRankedDeck,
+  emptyWeights,
+  getDislikedGenres,
+  getTasteSummary,
+  getTopAffinityGenres,
+  getTopSeedSwipes,
+  hasActiveDiscoveryFilters,
+  matchesDiscoveryFilters,
+  rebuildWeightsFromSwipes,
+} from './recommender'
+import type { MediaItem, SwipeAction, SwipeRecord } from '../types'
+
+function makeItem(overrides: Partial<MediaItem> & { tmdb_id: number; title: string }): MediaItem {
+  return {
+    media_type: 'movie',
+    overview: 'A test movie',
+    poster_path: '/poster.jpg',
+    backdrop_path: null,
+    genres: ['Drama'],
+    keywords: [],
+    cast: [],
+    directors: [],
+    writers: [],
+    studios: [],
+    release_year: 2022,
+    runtime: 110,
+    vote_average: 7.4,
+    vote_count: 1200,
+    popularity: 50,
+    original_language: 'en',
+    source: 'tmdb',
+    ...overrides,
+  }
+}
+
+function makeSwipe(
+  userId: string,
+  item: MediaItem,
+  action: SwipeAction,
+  updatedAt = new Date().toISOString()
+): SwipeRecord {
+  return {
+    id: `${userId}-${item.media_type}-${item.tmdb_id}`,
+    profile_id: `profile-${userId}`,
+    user_id: userId,
+    media_type: item.media_type,
+    tmdb_id: item.tmdb_id,
+    action,
+    media_snapshot: item,
+    created_at: updatedAt,
+    updated_at: updatedAt,
+  }
+}
+
+describe('recommender weights', () => {
+  test('applySwipeToWeights increments genres, keywords, directors, cast, language, decade', () => {
+    const item = makeItem({
+      tmdb_id: 1,
+      title: 'Arrival',
+      genres: ['Sci-Fi', 'Drama'],
+      keywords: ['alien', 'linguistics'],
+      directors: ['Denis Villeneuve'],
+      cast: ['Amy Adams'],
+      original_language: 'en',
+      release_year: 2016,
+    })
+    const w = applySwipeToWeights(emptyWeights('p1', 'u1'), item, 'like')
+    expect(w.genres['Sci-Fi']).toBe(1.5)
+    expect(w.keywords['alien']).toBe(1.13)
+    expect(w.people['Denis Villeneuve']).toBe(2.1)
+    expect(w.people['Amy Adams']).toBe(0.83)
+    expect(w.decades['2010s']).toBe(0.52)
+  })
+
+  test('applySwipeToWeights ignores skip actions', () => {
+    const base = emptyWeights('p1', 'u1')
+    const item = makeItem({ tmdb_id: 2, title: 'Skipped' })
+    expect(applySwipeToWeights(base, item, 'skip')).toBe(base)
+  })
+
+  test('rebuildWeightsFromSwipes matches sequential application', () => {
+    const a = makeItem({ tmdb_id: 1, title: 'A', genres: ['Sci-Fi'] })
+    const b = makeItem({ tmdb_id: 2, title: 'B', genres: ['Horror'] })
+    const rebuilt = rebuildWeightsFromSwipes('p1', 'u1', [
+      { action: 'like', media_snapshot: a },
+      { action: 'dislike', media_snapshot: b },
+    ])
+    expect(rebuilt.genres['Sci-Fi']).toBe(1.5)
+    expect(rebuilt.genres['Horror']).toBe(-1.5)
+  })
+})
+
+describe('affinity & taste summary', () => {
+  const sciFiLikes = Array.from({ length: 6 }, (_, i) =>
+    makeSwipe(
+      'u1',
+      makeItem({
+        tmdb_id: 100 + i,
+        title: `SciFi ${i}`,
+        genres: ['Sci-Fi'],
+        studios: ['A24'],
+        directors: ['Denis Villeneuve'],
+        keywords: ['time travel'],
+      }),
+      'like'
+    )
+  )
+  const horrorDislikes = Array.from({ length: 6 }, (_, i) =>
+    makeSwipe(
+      'u1',
+      makeItem({
+        tmdb_id: 200 + i,
+        title: `Horror ${i}`,
+        genres: ['Horror'],
+      }),
+      'dislike'
+    )
+  )
+
+  test('getTopAffinityGenres surfaces liked genres', () => {
+    const top = getTopAffinityGenres([...sciFiLikes, ...horrorDislikes], 3)
+    expect(top).toContain('Sci-Fi')
+    expect(top).not.toContain('Horror')
+  })
+
+  test('getDislikedGenres surfaces strongly disliked genres unless protected', () => {
+    const all = [...sciFiLikes, ...horrorDislikes]
+    expect(getDislikedGenres(all, [], 3)).toContain('Horror')
+    expect(getDislikedGenres(all, ['Horror'], 3)).not.toContain('Horror')
+  })
+
+  test('getTasteSummary exposes studios, people, keywords, and genres', () => {
+    const summary = getTasteSummary([...sciFiLikes, ...horrorDislikes])
+    expect(summary.genres[0]?.label).toBe('Sci-Fi')
+    expect(summary.studios[0]?.label).toBe('A24')
+    expect(summary.people[0]?.label).toBe('Denis Villeneuve')
+    expect(summary.keywords[0]?.label).toBe('time travel')
+  })
+})
+
+describe('getTopSeedSwipes', () => {
+  test('prioritizes mutual positive seeds in shared spaces and balances members', () => {
+    const mutual = makeItem({ tmdb_id: 1, title: 'Dune', genres: ['Sci-Fi'] })
+    const u1Only = makeItem({ tmdb_id: 2, title: 'Blade Runner', genres: ['Sci-Fi'] })
+    const u2Only = makeItem({ tmdb_id: 3, title: 'Amelie', genres: ['Romance'] })
+    const swipes = [
+      makeSwipe('u1', mutual, 'like'),
+      makeSwipe('u1', u1Only, 'like'),
+      makeSwipe('u2', mutual, 'like'),
+      makeSwipe('u2', u2Only, 'like'),
+    ]
+    const seeds = getTopSeedSwipes(swipes, 'movie', 3)
+    expect(seeds[0]?.id).toBe(1)
+    expect(seeds.map((s) => s.id)).toContain(2)
+    expect(seeds.map((s) => s.id)).toContain(3)
+  })
+})
+
+describe('discovery filters', () => {
+  test('matchesDiscoveryFilters respects era, runtime, and language', () => {
+    const recentShortEn = makeItem({
+      tmdb_id: 1,
+      title: 'Quick Hit',
+      release_year: 2023,
+      runtime: 95,
+      original_language: 'en',
+    })
+    const classicLongKo = makeItem({
+      tmdb_id: 2,
+      title: 'Old Epic',
+      release_year: 1995,
+      runtime: 160,
+      original_language: 'ko',
+    })
+
+    expect(matchesDiscoveryFilters(recentShortEn, { era: '2020s', maxRuntime: 100, language: 'en' })).toBe(true)
+    expect(matchesDiscoveryFilters(classicLongKo, { era: '2020s' })).toBe(false)
+    expect(matchesDiscoveryFilters(classicLongKo, { era: 'classics', language: 'non-en' })).toBe(true)
+    expect(matchesDiscoveryFilters(recentShortEn, { language: 'non-en' })).toBe(false)
+    expect(matchesDiscoveryFilters(classicLongKo, { maxRuntime: 120 })).toBe(false)
+    expect(hasActiveDiscoveryFilters({ era: 'any', maxRuntime: null, language: 'any', watchProviders: [] })).toBe(false)
+    expect(hasActiveDiscoveryFilters({ era: '2020s' })).toBe(true)
+  })
+})
+
+describe('buildRankedDeck', () => {
+  test('excludes swiped keys and boosts partner picks in shared spaces', () => {
+    const partnerPick = makeItem({ tmdb_id: 10, title: 'Partner Pick', genres: ['Drama'], vote_average: 7.0 })
+    const soloPick = makeItem({ tmdb_id: 11, title: 'Solo Pick', genres: ['Drama'], vote_average: 7.2 })
+    const alreadySwiped = makeItem({ tmdb_id: 12, title: 'Seen', genres: ['Drama'] })
+
+    const deck = buildRankedDeck({
+      catalog: [partnerPick, soloPick, alreadySwiped],
+      filter: 'movie',
+      mySwipedKeys: new Set(['movie:12']),
+      partnerPositiveKeys: new Map([['movie:10', 1]]),
+      memberWeights: [],
+      isShared: true,
+      includeExplore: false,
+    })
+
+    expect(deck.map((i) => i.tmdb_id)).toEqual([10, 11])
+    expect(deck[0]?.reason).toBe('Partner liked this')
+  })
+
+  test('injects explore/wildcard picks every 3rd slot when includeExplore is true', () => {
+    const catalog = Array.from({ length: 6 }, (_, i) =>
+      makeItem({
+        tmdb_id: 50 + i,
+        title: `Title ${i}`,
+        genres: ['Sci-Fi'],
+        vote_average: 6.5 + i * 0.4,
+      })
+    )
+    const swipes = [makeSwipe('u1', makeItem({ tmdb_id: 99, title: 'Seed', genres: ['Sci-Fi'] }), 'like')]
+    const deck = buildRankedDeck({
+      catalog,
+      filter: 'both',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: swipes,
+      includeExplore: true,
+    })
+    expect(deck.some((i) => i.isExplore)).toBe(true)
+  })
+})

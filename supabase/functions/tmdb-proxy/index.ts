@@ -812,6 +812,390 @@ async function fetchConsensusSemanticRows(
   return blended.sort((a, b) => b.semantic_score - a.semantic_score).slice(0, limit)
 }
 
+interface DiscoverFilters {
+  minYear?: number;
+  maxYear?: number;
+  maxRuntime?: number;
+  language?: string;
+  watchProviders?: number[];
+  watchRegion?: string;
+}
+
+interface WatchProviderItem {
+  id: number;
+  name: string;
+  logo_path: string | null;
+}
+
+interface MediaDetailsResponse {
+  media_type: "movie" | "tv";
+  tmdb_id: number;
+  trailerKey: string | null;
+  imdbId: string | null;
+  providers: {
+    link: string | null;
+    flatrate: WatchProviderItem[];
+    rent: WatchProviderItem[];
+    buy: WatchProviderItem[];
+  };
+  keywords: string[];
+  cast: string[];
+  directors: string[];
+  writers: string[];
+  studios: string[];
+  runtime: number | null;
+  vote_count: number | null;
+  original_language: string;
+  overview: string;
+  genres: string[];
+}
+
+function parseDiscoverFilters(raw: unknown): DiscoverFilters {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: DiscoverFilters = {};
+  if (typeof obj.minYear === "number" && Number.isFinite(obj.minYear) && obj.minYear >= 1900) {
+    out.minYear = Math.floor(obj.minYear);
+  }
+  if (typeof obj.maxYear === "number" && Number.isFinite(obj.maxYear) && obj.maxYear >= 1900) {
+    out.maxYear = Math.floor(obj.maxYear);
+  }
+  if (typeof obj.maxRuntime === "number" && Number.isFinite(obj.maxRuntime) && obj.maxRuntime >= 30) {
+    out.maxRuntime = Math.floor(obj.maxRuntime);
+  }
+  if (typeof obj.language === "string" && obj.language.trim()) {
+    out.language = obj.language.trim().toLowerCase();
+  }
+  if (Array.isArray(obj.watchProviders)) {
+    const ids = [...new Set(obj.watchProviders.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (ids.length > 0) out.watchProviders = ids.slice(0, 8);
+  }
+  if (typeof obj.watchRegion === "string" && /^[a-zA-Z]{2}$/.test(obj.watchRegion.trim())) {
+    out.watchRegion = obj.watchRegion.trim().toUpperCase();
+  }
+  return out;
+}
+
+function applyDiscoverFilters(
+  params: Record<string, string>,
+  mediaType: "movie" | "tv",
+  filters?: DiscoverFilters
+) {
+  if (!filters) return;
+  const datePrefix = mediaType === "movie" ? "primary_release_date" : "first_air_date";
+  if (filters.minYear) params[`${datePrefix}.gte`] = `${filters.minYear}-01-01`;
+  if (filters.maxYear) params[`${datePrefix}.lte`] = `${filters.maxYear}-12-31`;
+  if (filters.maxRuntime) params["with_runtime.lte"] = String(filters.maxRuntime);
+  if (filters.language === "non-en") {
+    params.with_original_language = "ko|ja|fr|es|de|it|zh|pt|sv|da|hi|no|pl|ru|th|tr|nl|fa";
+  } else if (filters.language && /^[a-z]{2}$/.test(filters.language)) {
+    params.with_original_language = filters.language;
+  }
+  if (filters.watchProviders && filters.watchProviders.length > 0) {
+    params.with_watch_providers = filters.watchProviders.join("|");
+    params.watch_region = filters.watchRegion || "US";
+  }
+}
+
+async function fetchMediaDetailsFromTmdb(
+  admin: SupabaseClient | null,
+  mediaType: "movie" | "tv",
+  tmdbId: number,
+  region: string,
+  readToken?: string,
+  apiKey?: string,
+  geminiApiKey?: string
+): Promise<MediaDetailsResponse | null> {
+  const data = await tmdbGetJson(
+    `${mediaType}/${tmdbId}`,
+    { append_to_response: "keywords,credits,videos,watch/providers,external_ids" },
+    readToken,
+    apiKey
+  );
+  if (!data) return null;
+
+  const rawKeywords = mediaType === "movie"
+    ? ((data.keywords?.keywords ?? []) as Array<{ name?: string }>)
+    : ((data.keywords?.results ?? []) as Array<{ name?: string }>);
+  const keywords = rawKeywords
+    .map((k) => String(k.name ?? "").trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 12);
+
+  const cast = ((data.credits?.cast ?? []) as Array<{ name?: string }>)
+    .map((c) => String(c.name ?? "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const directors = mediaType === "movie"
+    ? ((data.credits?.crew ?? []) as Array<{ job?: string; name?: string }>)
+        .filter((c) => c.job === "Director" && c.name)
+        .map((c) => String(c.name).trim())
+        .slice(0, 2)
+    : ((data.created_by ?? []) as Array<{ name?: string }>)
+        .map((c) => String(c.name ?? "").trim())
+        .filter(Boolean)
+        .slice(0, 2);
+
+  const writerJobs = new Set(["Screenplay", "Writer", "Story"]);
+  const writers = [
+    ...new Set(
+      ((data.credits?.crew ?? []) as Array<{ job?: string; name?: string }>)
+        .filter((c) => c.job && writerJobs.has(c.job) && c.name)
+        .map((c) => String(c.name).trim())
+        .filter(Boolean)
+    ),
+  ].slice(0, 2);
+
+  const networks = ((data.networks ?? []) as Array<{ name?: string }>)
+    .map((n) => String(n.name ?? "").trim())
+    .filter(Boolean);
+  const companies = ((data.production_companies ?? []) as Array<{ name?: string }>)
+    .map((p) => String(p.name ?? "").trim())
+    .filter(Boolean);
+  const studios = [
+    ...new Set(mediaType === "tv" ? [...networks, ...companies] : companies),
+  ].slice(0, 3);
+
+  const runtime = mediaType === "movie"
+    ? (typeof data.runtime === "number" && data.runtime > 0 ? data.runtime : null)
+    : (Array.isArray(data.episode_run_time) && typeof data.episode_run_time[0] === "number"
+        ? data.episode_run_time[0]
+        : null);
+
+  const genres = ((data.genres ?? []) as Array<{ name?: string }>)
+    .map((g) => String(g.name ?? "").trim())
+    .filter(Boolean);
+
+  const overview = String(data.overview ?? "");
+  const original_language = String(data.original_language ?? "en");
+  const vote_count =
+    typeof data.vote_count === "number" && Number.isFinite(data.vote_count)
+      ? Math.round(data.vote_count)
+      : null;
+
+  // Videos: pick best YouTube trailer
+  const rawVideos = ((data.videos?.results ?? []) as Array<{
+    site?: string;
+    type?: string;
+    official?: boolean;
+    key?: string;
+  }>).filter((v) => v.site === "YouTube" && typeof v.key === "string" && v.key.length > 0);
+  const bestVideo =
+    rawVideos.find((v) => v.type === "Trailer" && v.official) ??
+    rawVideos.find((v) => v.type === "Trailer") ??
+    rawVideos.find((v) => v.type === "Teaser") ??
+    null;
+  const trailerKey = bestVideo?.key ?? null;
+
+  // Watch providers for user's region (with fallback to US if empty and region !== US)
+  const allRegions = (data["watch/providers"]?.results ?? {}) as Record<
+    string,
+    {
+      link?: string;
+      flatrate?: Array<{ provider_id?: number; provider_name?: string; logo_path?: string | null }>;
+      rent?: Array<{ provider_id?: number; provider_name?: string; logo_path?: string | null }>;
+      buy?: Array<{ provider_id?: number; provider_name?: string; logo_path?: string | null }>;
+    }
+  >;
+  const targetRegion = /^[A-Z]{2}$/.test(region) ? region : "US";
+  const regionData = allRegions[targetRegion] ?? (targetRegion !== "US" ? allRegions.US : undefined);
+  const mapProviders = (
+    list?: Array<{ provider_id?: number; provider_name?: string; logo_path?: string | null }>
+  ): WatchProviderItem[] => {
+    const seen = new Set<number>();
+    const out: WatchProviderItem[] = [];
+    for (const p of list ?? []) {
+      const id = Number(p.provider_id);
+      if (!id || !p.provider_name || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: String(p.provider_name),
+        logo_path: p.logo_path ? String(p.logo_path) : null,
+      });
+    }
+    return out.slice(0, 6);
+  };
+
+  const providers = {
+    link: typeof regionData?.link === "string" ? regionData.link : null,
+    flatrate: mapProviders(regionData?.flatrate),
+    rent: mapProviders(regionData?.rent),
+    buy: mapProviders(regionData?.buy),
+  };
+
+  const imdbIdRaw = data.external_ids?.imdb_id ?? data.imdb_id ?? null;
+  const imdbId = typeof imdbIdRaw === "string" && imdbIdRaw.startsWith("tt") ? imdbIdRaw : null;
+
+  // Opportunistically cache enriched metadata if admin client is available
+  if (admin) {
+    const rawDate = String(data.release_date ?? data.first_air_date ?? "");
+    const year = rawDate ? Number.parseInt(rawDate.slice(0, 4), 10) : 2024;
+    const nowIso = new Date().toISOString();
+    const { data: existingRow } = await admin
+      .from("media_cache")
+      .select("tmdb_id, embedding")
+      .eq("media_type", mediaType)
+      .eq("tmdb_id", tmdbId)
+      .maybeSingle();
+
+    let embedFields: Record<string, string> = {};
+    if (geminiApiKey && !existingRow?.embedding) {
+      const { vectors } = await embedBatchWithGemini(
+        [
+          buildEmbeddingText({
+            media_type: mediaType,
+            title: String(data.title ?? data.name ?? "Untitled"),
+            release_year: Number.isFinite(year) ? year : 2024,
+            genres,
+            studios,
+            directors,
+            writers,
+            cast,
+            keywords,
+            overview,
+          }),
+        ],
+        geminiApiKey
+      );
+      if (vectors[0]) {
+        embedFields = {
+          embedding: vectorToPgLiteral(vectors[0]),
+          embedding_updated_at: nowIso,
+        };
+      }
+    }
+
+    if (existingRow) {
+      await admin
+        .from("media_cache")
+        .update({
+          title: String(data.title ?? data.name ?? "Untitled"),
+          overview,
+          poster_path: data.poster_path ? String(data.poster_path) : null,
+          backdrop_path: data.backdrop_path ? String(data.backdrop_path) : null,
+          genres,
+          keywords,
+          cast_members: cast,
+          directors,
+          writers,
+          studios,
+          release_year: Number.isFinite(year) ? year : 2024,
+          runtime,
+          original_language,
+          vote_average: Number(Number(data.vote_average ?? 0).toFixed(1)),
+          vote_count,
+          popularity: Number(data.popularity ?? 0),
+          raw_source: "tmdb",
+          enriched_at: nowIso,
+          updated_at: nowIso,
+          ...embedFields,
+        })
+        .eq("media_type", mediaType)
+        .eq("tmdb_id", tmdbId);
+    } else {
+      await admin.from("media_cache").upsert(
+        {
+          media_type: mediaType,
+          tmdb_id: tmdbId,
+          title: String(data.title ?? data.name ?? "Untitled"),
+          overview,
+          poster_path: data.poster_path ? String(data.poster_path) : null,
+          backdrop_path: data.backdrop_path ? String(data.backdrop_path) : null,
+          genres,
+          keywords,
+          cast_members: cast,
+          directors,
+          writers,
+          studios,
+          release_year: Number.isFinite(year) ? year : 2024,
+          runtime,
+          original_language,
+          vote_average: Number(Number(data.vote_average ?? 0).toFixed(1)),
+          vote_count,
+          popularity: Number(data.popularity ?? 0),
+          raw_source: "tmdb",
+          enriched_at: nowIso,
+          updated_at: nowIso,
+          ...embedFields,
+        },
+        { onConflict: "media_type,tmdb_id" }
+      );
+    }
+  }
+
+  return {
+    media_type: mediaType,
+    tmdb_id: tmdbId,
+    trailerKey,
+    imdbId,
+    providers,
+    keywords,
+    cast,
+    directors,
+    writers,
+    studios,
+    runtime,
+    vote_count,
+    original_language,
+    overview,
+    genres,
+  };
+}
+
+async function searchTmdbCatalog(
+  admin: SupabaseClient | null,
+  query: string,
+  mediaType: "movie" | "tv" | "both",
+  page: number,
+  readToken?: string,
+  apiKey?: string
+): Promise<NormalizedItem[]> {
+  const cleaned = query.trim();
+  if (!cleaned) return [];
+  const path =
+    mediaType === "movie"
+      ? "search/movie"
+      : mediaType === "tv"
+        ? "search/tv"
+        : "search/multi";
+
+  const rawItems = await tmdbList(
+    path,
+    {
+      query: cleaned,
+      include_adult: "false",
+      page: String(Math.max(1, page)),
+    },
+    readToken,
+    apiKey
+  );
+
+  const normalized: NormalizedItem[] = [];
+  for (const raw of rawItems) {
+    const resolvedType =
+      mediaType === "both" ? String(raw.media_type ?? "") : mediaType;
+    if (resolvedType !== "movie" && resolvedType !== "tv") continue;
+    const id = Number(raw.id);
+    if (!id || !raw.poster_path) continue;
+    normalized.push(normalize(resolvedType, raw));
+  }
+
+  await upsertBasicCacheRows(admin, normalized);
+  const movies = normalized.filter((i) => i.media_type === "movie");
+  const tv = normalized.filter((i) => i.media_type === "tv");
+  const [hydratedMovies, hydratedTv] = await Promise.all([
+    hydrateItemsFromCache(admin, "movie", movies),
+    hydrateItemsFromCache(admin, "tv", tv),
+  ]);
+  const byKey = new Map<string, NormalizedItem>();
+  for (const it of [...hydratedMovies, ...hydratedTv]) {
+    byKey.set(`${it.media_type}:${it.tmdb_id}`, it);
+  }
+  return normalized.map((it) => byKey.get(`${it.media_type}:${it.tmdb_id}`) ?? it);
+}
+
 async function fetchPool(
   admin: SupabaseClient | null,
   mediaType: "movie" | "tv",
@@ -822,7 +1206,8 @@ async function fetchPool(
   memberSeedGroups: unknown,
   excludeKeySet: Set<string>,
   readToken?: string,
-  apiKey?: string
+  apiKey?: string,
+  filters?: DiscoverFilters
 ) {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
@@ -830,14 +1215,18 @@ async function fetchPool(
     .filter((id) => !mappedIds.includes(id))
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
+  const hasStrictFilters = Boolean(
+    filters?.minYear || filters?.maxYear || filters?.maxRuntime || filters?.language || filters?.watchProviders?.length
+  );
 
   const basePopularParams: Record<string, string> = {
     sort_by: "popularity.desc",
     include_adult: "false",
-    "vote_count.gte": "150",
+    "vote_count.gte": hasStrictFilters ? "40" : "150",
     page: String(page),
   };
   if (withoutGenresParam) basePopularParams.without_genres = withoutGenresParam;
+  applyDiscoverFilters(basePopularParams, mediaType, filters);
 
   const tasks: Array<Promise<{ items: Array<Record<string, unknown>>; fromSeed?: boolean }>> = [
     tmdbList(endpoint, basePopularParams, readToken, apiKey).then((items) => ({ items })),
@@ -848,21 +1237,23 @@ async function fetchPool(
     const romComParams: Record<string, string> = {
       sort_by: "vote_count.desc",
       include_adult: "false",
-      "vote_count.gte": "200",
+      "vote_count.gte": hasStrictFilters ? "40" : "200",
       with_genres: "10749,35",
       page: String(page),
     };
     if (withoutGenresParam) romComParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(romComParams, mediaType, filters);
     tasks.push(tmdbList(endpoint, romComParams, readToken, apiKey).then((items) => ({ items })));
   } else if (mappedIds.length > 0) {
     const tunedParams: Record<string, string> = {
       sort_by: "vote_count.desc",
       include_adult: "false",
-      "vote_count.gte": "180",
+      "vote_count.gte": hasStrictFilters ? "30" : "180",
       with_genres: mappedIds.join("|"),
       page: String(page),
     };
     if (withoutGenresParam) tunedParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(tunedParams, mediaType, filters);
     tasks.push(tmdbList(endpoint, tunedParams, readToken, apiKey).then((items) => ({ items })));
   }
 
@@ -877,15 +1268,16 @@ async function fetchPool(
   const bucketParams: Record<string, string> = {
     sort_by: "vote_count.desc",
     include_adult: "false",
-    "vote_count.gte": "150",
+    "vote_count.gte": hasStrictFilters ? "30" : "150",
     with_genres: bucket,
     page: String(Math.max(1, Math.ceil(page / buckets.length))),
   };
   if (withoutGenresParam) bucketParams.without_genres = withoutGenresParam;
+  applyDiscoverFilters(bucketParams, mediaType, filters);
   tasks.push(tmdbList(endpoint, bucketParams, readToken, apiKey).then((items) => ({ items })));
 
   // Rotate through up to 2 seeds per page call for stronger personalization in Discover
-  if (seedIds.length > 0) {
+  if (seedIds.length > 0 && !filters?.watchProviders?.length) {
     const seedIndices = [
       (page - 1) % seedIds.length,
       ...(seedIds.length > 1 ? [(page + 2) % seedIds.length] : []),
@@ -962,7 +1354,8 @@ async function fetchForYouPool(
   memberSeedGroups: unknown,
   excludeKeySet: Set<string>,
   readToken?: string,
-  apiKey?: string
+  apiKey?: string,
+  filters?: DiscoverFilters
 ) {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
@@ -970,6 +1363,9 @@ async function fetchForYouPool(
     .filter((id) => !mappedIds.includes(id))
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
+  const hasStrictFilters = Boolean(
+    filters?.minYear || filters?.maxYear || filters?.maxRuntime || filters?.language || filters?.watchProviders?.length
+  );
 
   const limitedSeeds = seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 10);
   const nowMs = Date.now();
@@ -1021,33 +1417,36 @@ async function fetchForYouPool(
     const qualityParams: Record<string, string> = {
       sort_by: "vote_average.desc",
       include_adult: "false",
-      "vote_count.gte": mediaType === "movie" ? "400" : "250",
-      "vote_average.gte": "6.8",
+      "vote_count.gte": hasStrictFilters ? "60" : mediaType === "movie" ? "400" : "250",
+      "vote_average.gte": hasStrictFilters ? "6.4" : "6.8",
       with_genres: mappedIds.join("|"),
       page: String(page),
     };
     if (withoutGenresParam) qualityParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(qualityParams, mediaType, filters);
     discoverTasks.push(tmdbList(endpoint, qualityParams, readToken, apiKey));
 
     const popParams: Record<string, string> = {
       sort_by: "popularity.desc",
       include_adult: "false",
-      "vote_count.gte": mediaType === "movie" ? "250" : "150",
-      "vote_average.gte": "6.5",
+      "vote_count.gte": hasStrictFilters ? "40" : mediaType === "movie" ? "250" : "150",
+      "vote_average.gte": hasStrictFilters ? "6.2" : "6.5",
       with_genres: mappedIds.join("|"),
       page: String(page),
     };
     if (withoutGenresParam) popParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(popParams, mediaType, filters);
     discoverTasks.push(tmdbList(endpoint, popParams, readToken, apiKey));
   } else {
     const fallbackParams: Record<string, string> = {
       sort_by: "vote_average.desc",
       include_adult: "false",
-      "vote_count.gte": mediaType === "movie" ? "500" : "300",
-      "vote_average.gte": "7.0",
+      "vote_count.gte": hasStrictFilters ? "60" : mediaType === "movie" ? "500" : "300",
+      "vote_average.gte": hasStrictFilters ? "6.5" : "7.0",
       page: String(page),
     };
     if (withoutGenresParam) fallbackParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(fallbackParams, mediaType, filters);
     discoverTasks.push(tmdbList(endpoint, fallbackParams, readToken, apiKey));
   }
 
@@ -1244,6 +1643,34 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    if (body.action === "search") {
+      const query = String(body.query ?? "");
+      const mediaType = (body.mediaType ?? "both") as "movie" | "tv" | "both";
+      const page = Math.max(1, Number(body.page ?? 1));
+      const items = await searchTmdbCatalog(admin, query, mediaType, page, readToken, apiKey);
+      return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (body.action === "details") {
+      const mediaType = body.media_type === "tv" ? "tv" : "movie";
+      const tmdbId = Number(body.tmdb_id);
+      const region = typeof body.region === "string" ? body.region.trim().toUpperCase() : "US";
+      if (!Number.isFinite(tmdbId) || tmdbId <= 0) {
+        return new Response(JSON.stringify({ error: "Invalid tmdb_id" }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const details = await fetchMediaDetailsFromTmdb(admin, mediaType, tmdbId, region, readToken, apiKey, geminiApiKey);
+      return new Response(JSON.stringify({ mode: "tmdb", details }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const filters = parseDiscoverFilters(body.filters);
+
     if (body.action === "for_you") {
       const mediaType = (body.mediaType ?? "both") as "movie" | "tv" | "both";
       const page = Math.max(1, Number(body.page ?? 1));
@@ -1259,12 +1686,12 @@ Deno.serve(async (req: Request) => {
       const items = [];
       if (mediaType === "movie" || mediaType === "both") {
         items.push(
-          ...(await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey))
+          ...(await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters))
         );
       }
       if (mediaType === "tv" || mediaType === "both") {
         items.push(
-          ...(await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey))
+          ...(await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters))
         );
       }
       return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
@@ -1284,10 +1711,10 @@ Deno.serve(async (req: Request) => {
     const excludeKeySet = new Set(excludeKeys);
     const items = [];
     if (mediaType === "movie" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey)));
+      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters)));
     }
     if (mediaType === "tv" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey)));
+      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters)));
     }
     return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },

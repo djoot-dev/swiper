@@ -79,6 +79,42 @@ export interface TasteWeights {
   updated_at?: string
 }
 
+export interface DiscoveryFilters {
+  era?: 'any' | '2020s' | '2010s+' | '2000s' | 'classics'
+  maxRuntime?: number | null
+  language?: string
+  watchProviders?: number[]
+}
+
+export interface WatchProvider {
+  id: number
+  name: string
+  logo_path: string | null
+}
+
+export interface MediaDetails {
+  media_type: MediaType
+  tmdb_id: number
+  trailerKey: string | null
+  imdbId: string | null
+  providers: {
+    link: string | null
+    flatrate: WatchProvider[]
+    rent: WatchProvider[]
+    buy: WatchProvider[]
+  }
+  keywords: string[]
+  cast: string[]
+  directors: string[]
+  writers: string[]
+  studios: string[]
+  runtime: number | null
+  vote_count: number | null
+  original_language: string
+  overview?: string
+  genres?: string[]
+}
+
 export interface MatchAlert {
   media: MediaItem
   profileName: string

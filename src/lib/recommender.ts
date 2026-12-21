@@ -1,4 +1,5 @@
 import type {
+  DiscoveryFilters,
   MediaFilter,
   MediaItem,
   MediaType,
@@ -301,6 +302,70 @@ function buildBlendedAffinityAndGenreCounts(
   return { affinity: blendAffinities(profiles), genreCounts }
 }
 
+export interface TasteSummary {
+  genres: Array<{ label: string; score: number }>
+  people: Array<{ label: string; score: number }>
+  studios: Array<{ label: string; score: number }>
+  keywords: Array<{ label: string; score: number }>
+}
+
+export function getTasteSummary(swipes: SwipeRecord[]): TasteSummary {
+  if (swipes.length === 0) {
+    return { genres: [], people: [], studios: [], keywords: [] }
+  }
+  const { affinity } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
+  return {
+    genres: topTraits(affinity.genres, 6),
+    people: topTraits(affinity.people, 6),
+    studios: topTraits(affinity.studios, 5),
+    keywords: topTraits(affinity.keywords, 8),
+  }
+}
+
+export function hasActiveDiscoveryFilters(filters?: DiscoveryFilters): boolean {
+  if (!filters) return false
+  return Boolean(
+    (filters.era && filters.era !== 'any') ||
+      (typeof filters.maxRuntime === 'number' && filters.maxRuntime > 0) ||
+      (filters.language && filters.language !== 'any') ||
+      (filters.watchProviders && filters.watchProviders.length > 0)
+  )
+}
+
+export function matchesDiscoveryFilters(
+  item: MediaItem,
+  filters?: DiscoveryFilters
+): boolean {
+  if (!filters) return true
+  if (filters.era === '2020s' && item.release_year < 2020) return false
+  if (filters.era === '2010s+' && item.release_year < 2010) return false
+  if (filters.era === '2000s' && (item.release_year < 2000 || item.release_year > 2009)) {
+    return false
+  }
+  if (filters.era === 'classics' && item.release_year > 1999) return false
+
+  if (
+    typeof filters.maxRuntime === 'number' &&
+    filters.maxRuntime > 0 &&
+    typeof item.runtime === 'number' &&
+    item.runtime > 0 &&
+    item.runtime > filters.maxRuntime
+  ) {
+    return false
+  }
+
+  if (filters.language && filters.language !== 'any') {
+    const itemLang = (item.original_language ?? '').toLowerCase()
+    if (filters.language === 'non-en') {
+      if (itemLang === 'en') return false
+    } else if (itemLang && itemLang !== filters.language.toLowerCase()) {
+      return false
+    }
+  }
+
+  return true
+}
+
 export function getTopAffinityGenres(
   swipes: SwipeRecord[],
   limit = 3
@@ -575,6 +640,7 @@ export function buildRankedDeck(params: {
   allSwipes?: SwipeRecord[]
   boostedGenres?: string[]
   includeExplore?: boolean
+  filters?: DiscoveryFilters
 }): ScoredMediaItem[] {
   const {
     catalog,
@@ -586,6 +652,7 @@ export function buildRankedDeck(params: {
     allSwipes = [],
     boostedGenres = [],
     includeExplore = true,
+    filters,
   } = params
 
   const nowMs = Date.now()
@@ -603,6 +670,7 @@ export function buildRankedDeck(params: {
 
   const candidates = catalog.filter((item) => {
     if (filter !== 'both' && item.media_type !== filter) return false
+    if (!matchesDiscoveryFilters(item, filters)) return false
     const key = `${item.media_type}:${item.tmdb_id}`
     return !mySwipedKeys.has(key)
   })

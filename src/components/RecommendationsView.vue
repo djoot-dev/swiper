@@ -1,12 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { motion } from 'motion-v'
 import {
   Sparkles,
   Star,
-  Bookmark,
-  Heart,
-  X,
   Film,
   Tv,
   Users,
@@ -16,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-vue-next'
 import type {
+  MediaItem,
   Profile,
   ScoredMediaItem,
   SwipeAction,
@@ -24,6 +21,7 @@ import type {
 } from '../types'
 import { posterUrl } from '../lib/tmdb'
 import { getTopAffinityGenres } from '../lib/recommender'
+import MediaDetailModal from './MediaDetailModal.vue'
 
 const UNLOCK_THRESHOLD = 20
 
@@ -82,11 +80,24 @@ const consensusPicks = computed(() => {
     .slice(0, 10)
 })
 
-const wildcardPicks = computed(() =>
-  props.deck
-    .filter((i) => i.isExplore)
+const wildcardPicks = computed(() => {
+  const usedIds = new Set([
+    ...topPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`),
+    ...consensusPicks.value.map((i) => `${i.media_type}:${i.tmdb_id}`),
+  ])
+  const explicitExplore = props.deck.filter(
+    (i) => i.isExplore && !usedIds.has(`${i.media_type}:${i.tmdb_id}`)
+  )
+  if (explicitExplore.length >= 3) return explicitExplore.slice(0, 10)
+  return props.deck
+    .filter(
+      (i) =>
+        !usedIds.has(`${i.media_type}:${i.tmdb_id}`) &&
+        (i.vote_average ?? 0) >= 7.2
+    )
+    .sort((a, b) => (b.vote_average ?? 0) - (a.vote_average ?? 0))
     .slice(0, 10)
-)
+})
 
 const blendedTopGenres = computed(() =>
   getTopAffinityGenres(props.allSwipes, 3)
@@ -111,8 +122,8 @@ const genreShelves = computed(() => {
     .filter((shelf) => shelf.items.length >= 2)
 })
 
-function act(item: ScoredMediaItem, action: SwipeAction) {
-  emit('swipe', item, action)
+function act(item: MediaItem, action: SwipeAction) {
+  emit('swipe', selected.value ?? (item as ScoredMediaItem), action)
   if (
     selected.value &&
     selected.value.media_type === item.media_type &&
@@ -449,111 +460,11 @@ function act(item: ScoredMediaItem, action: SwipeAction) {
     </div>
 
     <!-- Detail & Quick Action Modal -->
-    <div
+    <MediaDetailModal
       v-if="selected"
-      class="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
-      @click="selected = null"
-    >
-      <motion.div
-        :initial="{ y: 40, opacity: 0 }"
-        :animate="{ y: 0, opacity: 1 }"
-        :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
-        class="w-full max-w-md overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:rounded-[28px]"
-        @click.stop
-      >
-        <div
-          class="relative h-48 w-full overflow-hidden"
-          :style="{
-            background: `linear-gradient(155deg, ${selected.accent ?? '#4f46e5'}, #09090b)`,
-          }"
-        >
-          <img
-            v-if="posterUrl(selected.backdrop_path ?? selected.poster_path)"
-            :src="posterUrl(selected.backdrop_path ?? selected.poster_path)!"
-            :alt="selected.title"
-            referrerpolicy="no-referrer"
-            class="h-full w-full object-cover"
-          />
-          <div
-            class="pointer-events-none absolute inset-0 bg-gradient-to-t from-zinc-900 via-zinc-900/35 to-transparent"
-          />
-          <button
-            type="button"
-            class="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md"
-            @click="selected = null"
-          >
-            <X class="h-4 w-4" />
-          </button>
-          <div class="absolute bottom-3 left-5 right-5 flex items-end justify-between gap-2">
-            <div>
-              <span class="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-200 backdrop-blur-md">
-                {{ matchPercent(selected) }}% match
-              </span>
-              <h3 class="mt-1 text-xl font-bold leading-tight text-white">
-                {{ selected.title }}
-              </h3>
-            </div>
-            <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/60 px-2 py-1 text-xs font-semibold text-amber-300 backdrop-blur-md">
-              <Star class="h-3.5 w-3.5 fill-amber-300" />
-              {{ selected.vote_average.toFixed(1) }}
-            </span>
-          </div>
-        </div>
-
-        <div class="space-y-4 p-5 pb-safe">
-          <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-            <span class="uppercase">{{
-              selected.media_type === 'tv' ? 'Series' : 'Movie'
-            }}</span>
-            <span>·</span>
-            <span>{{ selected.release_year }}</span>
-            <span>·</span>
-            <span class="text-amber-300">{{ selected.reason }}</span>
-          </div>
-
-          <p class="text-sm leading-relaxed text-zinc-200">
-            {{ selected.overview || 'No synopsis available yet.' }}
-          </p>
-
-          <div class="flex flex-wrap gap-1.5">
-            <span
-              v-for="g in selected.genres"
-              :key="g"
-              class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200"
-            >
-              {{ g }}
-            </span>
-          </div>
-
-          <!-- 1-tap actions -->
-          <div class="grid grid-cols-3 gap-2 pt-1">
-            <button
-              type="button"
-              class="flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 py-2.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20"
-              @click="act(selected, 'dislike')"
-            >
-              <X class="h-4 w-4" />
-              Nope
-            </button>
-            <button
-              type="button"
-              class="flex items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/15 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25"
-              @click="act(selected, 'watchlist')"
-            >
-              <Bookmark class="h-4 w-4" />
-              Watchlist
-            </button>
-            <button
-              type="button"
-              class="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/15 py-2.5 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
-              @click="act(selected, 'like')"
-            >
-              <Heart class="h-4 w-4" />
-              Liked
-            </button>
-          </div>
-        </div>
-      </motion.div>
-    </div>
+      :item="selected"
+      @close="selected = null"
+      @action="act"
+    />
   </div>
 </template>

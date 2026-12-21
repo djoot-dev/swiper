@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { motion } from 'motion-v'
 import {
   Star,
@@ -10,9 +10,12 @@ import {
   Users,
   Info,
   X,
+  Play,
+  ExternalLink,
+  Loader2,
 } from 'lucide-vue-next'
-import type { ScoredMediaItem, SwipeAction } from '../types'
-import { posterUrl } from '../lib/tmdb'
+import type { MediaDetails, ScoredMediaItem, SwipeAction } from '../types'
+import { fetchMediaDetails, posterUrl, providerLogoUrl } from '../lib/tmdb'
 
 const props = defineProps<{
   item: ScoredMediaItem
@@ -25,8 +28,43 @@ const emit = defineEmits<{
 }>()
 
 const showDetails = ref(false)
+const details = ref<MediaDetails | null>(null)
+const loadingDetails = ref(false)
 const dragOffset = ref({ x: 0, y: 0 })
 const isDragging = ref(false)
+
+watch(showDetails, async (open) => {
+  if (!open || details.value || props.item.source === 'mock') return
+  loadingDetails.value = true
+  try {
+    details.value = await fetchMediaDetails(props.item.media_type, props.item.tmdb_id)
+  } finally {
+    loadingDetails.value = false
+  }
+})
+
+const displayWriters = computed(() =>
+  details.value?.writers?.length ? details.value.writers : props.item.writers ?? []
+)
+const displayStudios = computed(() =>
+  details.value?.studios?.length ? details.value.studios : props.item.studios ?? []
+)
+const displayDirectors = computed(() =>
+  details.value?.directors?.length ? details.value.directors : props.item.directors ?? []
+)
+const displayCast = computed(() =>
+  details.value?.cast?.length ? details.value.cast : props.item.cast ?? []
+)
+const displayKeywords = computed(() =>
+  details.value?.keywords?.length ? details.value.keywords : props.item.keywords ?? []
+)
+const trailerUrl = computed(() =>
+  details.value?.trailerKey ? `https://www.youtube.com/watch?v=${details.value.trailerKey}` : null
+)
+const tmdbUrl = computed(
+  () => `https://www.themoviedb.org/${props.item.media_type}/${props.item.tmdb_id}`
+)
+const flatrateProviders = computed(() => details.value?.providers?.flatrate ?? [])
 
 const imageSrc = computed(() => posterUrl(props.item.poster_path))
 
@@ -340,6 +378,53 @@ const animateState = computed(() => {
             {{ item.overview }}
           </p>
 
+          <div v-if="item.source !== 'mock'" class="flex flex-wrap gap-2">
+            <a
+              v-if="trailerUrl"
+              :href="trailerUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+            >
+              <Play class="h-3.5 w-3.5 fill-zinc-950" />
+              Watch Trailer
+            </a>
+            <a
+              :href="tmdbUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/10"
+            >
+              TMDB
+              <ExternalLink class="h-3 w-3" />
+            </a>
+          </div>
+
+          <div v-if="loadingDetails" class="flex items-center gap-2 text-xs text-zinc-500">
+            <Loader2 class="h-3.5 w-3.5 animate-spin" />
+            Loading trailer &amp; streaming info…
+          </div>
+          <div v-else-if="flatrateProviders.length > 0" class="space-y-1.5">
+            <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              Streaming On
+            </p>
+            <div class="flex flex-wrap gap-1.5">
+              <div
+                v-for="p in flatrateProviders"
+                :key="p.id"
+                class="inline-flex items-center gap-1.5 rounded-lg bg-white/10 py-1 pl-1 pr-2 text-[11px] font-medium text-zinc-100"
+              >
+                <img
+                  v-if="providerLogoUrl(p.logo_path)"
+                  :src="providerLogoUrl(p.logo_path)!"
+                  :alt="p.name"
+                  class="h-4 w-4 rounded"
+                />
+                <span>{{ p.name }}</span>
+              </div>
+            </div>
+          </div>
+
           <div>
             <p class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               Genres
@@ -355,31 +440,49 @@ const animateState = computed(() => {
             </div>
           </div>
 
-          <div v-if="item.directors?.length">
+          <div v-if="displayDirectors.length">
             <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               {{ item.media_type === 'tv' ? 'Created by' : 'Directed by' }}
             </p>
             <p class="text-sm text-zinc-200">
-              {{ item.directors.join(', ') }}
+              {{ displayDirectors.join(', ') }}
             </p>
           </div>
 
-          <div v-if="item.cast?.length">
+          <div v-if="displayWriters.length">
+            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              Written by
+            </p>
+            <p class="text-sm text-zinc-300">
+              {{ displayWriters.join(', ') }}
+            </p>
+          </div>
+
+          <div v-if="displayCast.length">
             <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               Cast
             </p>
             <p class="text-sm text-zinc-300">
-              {{ item.cast.join(' · ') }}
+              {{ displayCast.join(' · ') }}
             </p>
           </div>
 
-          <div v-if="item.keywords.length">
+          <div v-if="displayStudios.length">
+            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+              {{ item.media_type === 'tv' ? 'Network & Studio' : 'Studio' }}
+            </p>
+            <p class="text-sm text-zinc-300">
+              {{ displayStudios.join(' · ') }}
+            </p>
+          </div>
+
+          <div v-if="displayKeywords.length">
             <p class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
               Vibe &amp; Themes
             </p>
             <div class="flex flex-wrap gap-1.5">
               <span
-                v-for="k in item.keywords"
+                v-for="k in displayKeywords"
                 :key="k"
                 class="rounded-full border border-white/10 px-2.5 py-0.5 text-xs text-zinc-300"
               >

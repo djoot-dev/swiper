@@ -13,9 +13,11 @@ import {
   Trash2,
   Pencil,
   X,
+  Share2,
+  RefreshCw,
 } from 'lucide-vue-next'
-import type { Profile, ProfileMember, TasteWeights } from '../types'
-import { topTraits } from '../lib/recommender'
+import type { Profile, ProfileMember, SwipeRecord, TasteWeights } from '../types'
+import { getTasteSummary } from '../lib/recommender'
 
 const props = defineProps<{
   profiles: Profile[]
@@ -28,6 +30,7 @@ const props = defineProps<{
   displayNameSavedAt?: number
   currentUserId: string
   activeWeights: TasteWeights | null
+  allSwipes: SwipeRecord[]
   swipeCount: number
 }>()
 
@@ -36,6 +39,9 @@ const emit = defineEmits<{
   (e: 'updateDisplayName', name: string): void
   (e: 'createShared', name: string): Promise<void>
   (e: 'joinShared', code: string): Promise<void>
+  (e: 'renameShared', profileId: string, name: string): Promise<void>
+  (e: 'regenerateInvite', profileId: string): Promise<string>
+  (e: 'removeMember', profileId: string, userId: string): Promise<void>
   (e: 'leaveShared', profileId: string): Promise<void>
   (e: 'deleteShared', profileId: string): Promise<void>
   (e: 'signOut'): void
@@ -82,20 +88,104 @@ const actionBusy = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 const copiedCode = ref<string | null>(null)
 
-const topGenres = computed(() =>
-  props.activeWeights ? topTraits(props.activeWeights.genres, 6) : []
-)
+const tasteSummary = computed(() => getTasteSummary(props.allSwipes))
+const topGenres = computed(() => tasteSummary.value.genres)
 const maxGenreScore = computed(() =>
-  Math.max(1, ...topGenres.value.map((g) => g.score))
+  Math.max(0.5, ...topGenres.value.map((g) => g.score))
 )
+const topKeywords = computed(() => tasteSummary.value.keywords)
+const topPeople = computed(() => tasteSummary.value.people)
+const topStudios = computed(() => tasteSummary.value.studios)
 
-const topKeywords = computed(() =>
-  props.activeWeights ? topTraits(props.activeWeights.keywords, 8) : []
-)
+const editingSpaceName = ref(false)
+const spaceNameInput = ref('')
+const spaceBusy = ref(false)
+const sharedToast = ref<string | null>(null)
+const pendingRemoveMemberId = ref<string | null>(null)
 
-const topPeople = computed(() =>
-  props.activeWeights ? topTraits(props.activeWeights.people, 6) : []
-)
+function flashSharedToast(msg: string) {
+  sharedToast.value = msg
+  setTimeout(() => {
+    if (sharedToast.value === msg) sharedToast.value = null
+  }, 2200)
+}
+
+function startRenameSpace() {
+  if (!activeProfile.value) return
+  spaceNameInput.value = activeProfile.value.name
+  editingSpaceName.value = true
+}
+
+async function submitRenameSpace() {
+  const cleaned = spaceNameInput.value.trim()
+  if (!cleaned || !activeProfile.value) return
+  spaceBusy.value = true
+  try {
+    await emit('renameShared', activeProfile.value.id, cleaned)
+    editingSpaceName.value = false
+    flashSharedToast('Space renamed')
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Could not rename space.',
+    }
+  } finally {
+    spaceBusy.value = false
+  }
+}
+
+async function handleRegenerateCode() {
+  if (!activeProfile.value) return
+  spaceBusy.value = true
+  try {
+    await emit('regenerateInvite', activeProfile.value.id)
+    flashSharedToast('Invite code regenerated')
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Could not regenerate invite code.',
+    }
+  } finally {
+    spaceBusy.value = false
+  }
+}
+
+async function handleRemoveMember(userId: string) {
+  if (!activeProfile.value) return
+  spaceBusy.value = true
+  try {
+    await emit('removeMember', activeProfile.value.id, userId)
+    pendingRemoveMemberId.value = null
+    flashSharedToast('Member removed')
+  } catch (e) {
+    feedback.value = {
+      type: 'err',
+      text: e instanceof Error ? e.message : 'Could not remove member.',
+    }
+  } finally {
+    spaceBusy.value = false
+  }
+}
+
+async function shareInviteLink(profile: Profile) {
+  if (!profile.invite_code) return
+  const link = `${window.location.origin}/?join=${profile.invite_code}`
+  const text = `Join "${profile.name}" on Swiper to find movies & series to watch together:`
+  if (typeof navigator !== 'undefined' && navigator.share) {
+    try {
+      await navigator.share({ title: `Join ${profile.name} on Swiper`, text, url: link })
+      return
+    } catch {
+      // User cancelled or share failed — fall through to copy
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(link)
+    flashSharedToast('Invite link copied!')
+  } catch {
+    // ignore
+  }
+}
 
 const activeProfile = computed(() =>
   props.profiles.find((p) => p.id === props.activeProfileId)
@@ -187,7 +277,11 @@ async function copyCode(code: string) {
       <div class="flex items-center justify-between">
         <div>
           <p class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
-            Active Taste Engine
+            {{
+              activeProfile?.type === 'shared'
+                ? 'Blended Group Taste'
+                : 'Active Taste Engine'
+            }}
           </p>
           <h3 class="mt-0.5 text-lg font-bold text-white">
             {{ activeProfile?.name ?? 'My Taste' }}
@@ -228,7 +322,7 @@ async function copyCode(code: string) {
 
       <div v-if="topPeople.length > 0" class="mt-4">
         <p class="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-          Favorite Directors &amp; Cast
+          Favorite Directors, Writers &amp; Cast
         </p>
         <div class="flex flex-wrap gap-1.5">
           <span
@@ -237,6 +331,21 @@ async function copyCode(code: string) {
             class="rounded-full border border-amber-400/25 bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-200"
           >
             {{ p.label }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="topStudios.length > 0" class="mt-4">
+        <p class="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+          Favorite Studios &amp; Networks
+        </p>
+        <div class="flex flex-wrap gap-1.5">
+          <span
+            v-for="st in topStudios"
+            :key="st.label"
+            class="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] text-emerald-200"
+          >
+            {{ st.label }}
           </span>
         </div>
       </div>
@@ -310,19 +419,33 @@ async function copyCode(code: string) {
           </div>
         </div>
 
-        <button
+        <div
           v-if="profile.type === 'shared' && profile.invite_code"
-          type="button"
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/5 text-zinc-300 transition hover:bg-white/10"
-          title="Copy invite code"
-          @click.stop="copyCode(profile.invite_code)"
+          class="flex shrink-0 items-center gap-1.5"
         >
-          <Check
-            v-if="copiedCode === profile.invite_code"
-            class="h-4 w-4 text-emerald-400"
-          />
-          <Copy v-else class="h-3.5 w-3.5" />
-        </button>
+          <button
+            type="button"
+            class="flex h-8 w-8 items-center justify-center rounded-lg bg-white/5 text-zinc-300 transition hover:bg-white/10"
+            title="Share invite link"
+            aria-label="Share invite link"
+            @click.stop="shareInviteLink(profile)"
+          >
+            <Share2 class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            class="flex h-8 w-8 items-center justify-center rounded-lg bg-white/5 text-zinc-300 transition hover:bg-white/10"
+            title="Copy invite code"
+            aria-label="Copy invite code"
+            @click.stop="copyCode(profile.invite_code)"
+          >
+            <Check
+              v-if="copiedCode === profile.invite_code"
+              class="h-4 w-4 text-emerald-400"
+            />
+            <Copy v-else class="h-3.5 w-3.5" />
+          </button>
+        </div>
       </button>
     </section>
 
@@ -331,9 +454,61 @@ async function copyCode(code: string) {
       v-if="activeProfile?.type === 'shared' && members.length > 0"
       class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
     >
-      <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500">
-        Members in {{ activeProfile.name }}
+      <div class="flex items-center justify-between gap-2">
+        <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500">
+          Members in {{ activeProfile.name }}
+        </p>
+        <div v-if="isOwnerOfActive && !editingSpaceName" class="flex items-center gap-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg bg-white/5 px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/10"
+            title="Rename space"
+            @click="startRenameSpace"
+          >
+            <Pencil class="h-3 w-3" />
+            Rename
+          </button>
+          <button
+            type="button"
+            :disabled="spaceBusy"
+            class="inline-flex items-center gap-1 rounded-lg bg-white/5 px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/10 disabled:opacity-50"
+            title="Regenerate invite code"
+            @click="handleRegenerateCode"
+          >
+            <RefreshCw class="h-3 w-3" />
+            New code
+          </button>
+        </div>
+      </div>
+
+      <form v-if="editingSpaceName" class="flex gap-1.5" @submit.prevent="submitRenameSpace">
+        <input
+          v-model="spaceNameInput"
+          type="text"
+          maxlength="40"
+          placeholder="Space name"
+          class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-1.5 text-xs text-white outline-none focus:border-amber-400/60"
+        />
+        <button
+          type="submit"
+          :disabled="spaceBusy || !spaceNameInput.trim()"
+          class="rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-40"
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          class="rounded-xl bg-white/5 px-2.5 py-1.5 text-xs text-zinc-300"
+          @click="editingSpaceName = false"
+        >
+          Cancel
+        </button>
+      </form>
+
+      <p v-if="sharedToast" class="text-[11px] font-medium text-emerald-300">
+        {{ sharedToast }}
       </p>
+
       <div class="flex flex-wrap gap-2">
         <span
           v-for="m in members"
@@ -345,6 +520,27 @@ async function copyCode(code: string) {
           <span v-if="m.role === 'owner'" class="text-[10px] text-zinc-400"
             >· host</span
           >
+          <template v-else-if="isOwnerOfActive && m.user_id !== currentUserId">
+            <button
+              v-if="pendingRemoveMemberId === m.user_id"
+              type="button"
+              :disabled="spaceBusy"
+              class="ml-1 rounded bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white"
+              @click="handleRemoveMember(m.user_id)"
+            >
+              Confirm
+            </button>
+            <button
+              v-else
+              type="button"
+              class="ml-0.5 text-zinc-400 transition hover:text-rose-300"
+              title="Remove member"
+              aria-label="Remove member"
+              @click="pendingRemoveMemberId = m.user_id"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </template>
         </span>
       </div>
 

@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { motion } from 'motion-v'
-import { Sparkles, ArrowRight, Loader2 } from 'lucide-vue-next'
+import { Sparkles, ArrowRight, Loader2, Mail } from 'lucide-vue-next'
 import { supabase } from '../lib/supabase'
 
 const emit = defineEmits<{
   (e: 'authenticated'): void
 }>()
 
-const mode = ref<'signin' | 'signup'>('signin')
+const mode = ref<'signin' | 'signup' | 'magic' | 'forgot'>('signin')
 const displayName = ref('')
 const email = ref('')
 const password = ref('')
@@ -16,19 +16,50 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 
+function switchMode(next: 'signin' | 'signup' | 'magic' | 'forgot') {
+  mode.value = next
+  error.value = null
+  notice.value = null
+}
+
 async function submit() {
   error.value = null
   notice.value = null
-  if (!email.value.trim() || password.value.length < 6) {
-    error.value = 'Enter a valid email and password (at least 6 characters).'
+  const cleanEmail = email.value.trim()
+  if (!cleanEmail) {
+    error.value = 'Enter a valid email address.'
     return
   }
+  if ((mode.value === 'signin' || mode.value === 'signup') && password.value.length < 6) {
+    error.value = 'Password must be at least 6 characters.'
+    return
+  }
+
   loading.value = true
   try {
+    if (mode.value === 'forgot') {
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: window.location.origin,
+      })
+      if (resetErr) throw resetErr
+      notice.value = 'Check your email for a password reset link.'
+      return
+    }
+
+    if (mode.value === 'magic') {
+      const { error: otpErr } = await supabase.auth.signInWithOtp({
+        email: cleanEmail,
+        options: { emailRedirectTo: window.location.origin },
+      })
+      if (otpErr) throw otpErr
+      notice.value = 'Magic link sent! Open the email on this device to sign in.'
+      return
+    }
+
     if (mode.value === 'signup') {
       const cleanedName = displayName.value.trim()
       const { data, error: signUpErr } = await supabase.auth.signUp({
-        email: email.value.trim(),
+        email: cleanEmail,
         password: password.value,
         ...(cleanedName
           ? { options: { data: { display_name: cleanedName } } }
@@ -44,7 +75,7 @@ async function submit() {
       }
     } else {
       const { error: signInErr } = await supabase.auth.signInWithPassword({
-        email: email.value.trim(),
+        email: cleanEmail,
         password: password.value,
       })
       if (signInErr) throw signInErr
@@ -95,6 +126,7 @@ async function submit() {
         class="rounded-3xl border border-white/10 bg-zinc-900/80 p-6 shadow-2xl backdrop-blur-xl"
       >
         <div
+          v-if="mode === 'signin' || mode === 'signup'"
           class="mb-5 grid grid-cols-2 rounded-2xl bg-zinc-950/80 p-1 text-sm font-medium"
         >
           <button
@@ -105,7 +137,7 @@ async function submit() {
                 ? 'bg-zinc-800 text-white shadow'
                 : 'text-zinc-400 hover:text-zinc-200'
             "
-            @click="mode = 'signin'; error = null"
+            @click="switchMode('signin')"
           >
             Sign in
           </button>
@@ -117,9 +149,22 @@ async function submit() {
                 ? 'bg-zinc-800 text-white shadow'
                 : 'text-zinc-400 hover:text-zinc-200'
             "
-            @click="mode = 'signup'; error = null"
+            @click="switchMode('signup')"
           >
             Create account
+          </button>
+        </div>
+
+        <div v-else class="mb-4 flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-white">
+            {{ mode === 'magic' ? 'Sign in with magic link' : 'Reset your password' }}
+          </h2>
+          <button
+            type="button"
+            class="text-xs font-medium text-amber-300 hover:underline"
+            @click="switchMode('signin')"
+          >
+            Back
           </button>
         </div>
 
@@ -158,12 +203,22 @@ async function submit() {
             />
           </div>
 
-          <div>
-            <label
-              for="auth-password"
-              class="mb-1.5 block text-xs font-medium text-zinc-400"
-              >Password</label
-            >
+          <div v-if="mode === 'signin' || mode === 'signup'">
+            <div class="mb-1.5 flex items-center justify-between">
+              <label
+                for="auth-password"
+                class="block text-xs font-medium text-zinc-400"
+                >Password</label
+              >
+              <button
+                v-if="mode === 'signin'"
+                type="button"
+                class="text-[11px] font-medium text-zinc-400 transition hover:text-amber-300"
+                @click="switchMode('forgot')"
+              >
+                Forgot password?
+              </button>
+            </div>
             <input
               id="auth-password"
               v-model="password"
@@ -197,11 +252,32 @@ async function submit() {
           >
             <Loader2 v-if="loading" class="h-4 w-4 animate-spin" />
             <template v-else>
-              <span>{{ mode === 'signin' ? 'Continue' : 'Start swiping' }}</span>
-              <ArrowRight class="h-4 w-4" />
+              <Mail v-if="mode === 'magic' || mode === 'forgot'" class="h-4 w-4" />
+              <span>
+                {{
+                  mode === 'signin'
+                    ? 'Continue'
+                    : mode === 'signup'
+                      ? 'Start swiping'
+                      : mode === 'magic'
+                        ? 'Send magic link'
+                        : 'Send reset link'
+                }}
+              </span>
+              <ArrowRight v-if="mode === 'signin' || mode === 'signup'" class="h-4 w-4" />
             </template>
           </button>
         </form>
+
+        <button
+          v-if="mode === 'signin'"
+          type="button"
+          class="mt-4 flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] py-2.5 text-xs font-medium text-zinc-300 transition hover:bg-white/[0.07]"
+          @click="switchMode('magic')"
+        >
+          <Mail class="h-3.5 w-3.5 text-amber-300" />
+          Sign in with email magic link
+        </button>
       </div>
 
       <div
