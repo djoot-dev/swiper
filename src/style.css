@@ -11,6 +11,16 @@
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI",
       Roboto, Helvetica, Arial, sans-serif;
   }
+
+  /* iOS standalone PWAs with viewport-fit=cover can shrink 100% height above the
+     home indicator, leaving a blank gap beneath the bottom tab bar. */
+  @media (display-mode: standalone), (display-mode: fullscreen) {
+    html,
+    body,
+    #app {
+      height: 100vh;
+    }
+  }
 }
 
 .pb-safe {
