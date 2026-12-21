@@ -487,6 +487,29 @@ export function getTopSeedSwipes(
   return picked
 }
 
+/**
+ * Groups diverse positive seed titles per user so shared-space retrieval can balance
+ * every member fairly instead of letting the most active swiper dominate.
+ */
+export function getMemberSeedGroups(
+  swipes: SwipeRecord[],
+  mediaType: MediaType,
+  perMemberLimit = 8
+): Array<Array<{ id: number; title: string }>> {
+  const byUser = new Map<string, SwipeRecord[]>()
+  for (const s of swipes) {
+    const list = byUser.get(s.user_id)
+    if (list) list.push(s)
+    else byUser.set(s.user_id, [s])
+  }
+  const groups: Array<Array<{ id: number; title: string }>> = []
+  for (const userSwipes of byUser.values()) {
+    const seeds = getTopSeedSwipes(userSwipes, mediaType, perMemberLimit)
+    if (seeds.length > 0) groups.push(seeds)
+  }
+  return groups
+}
+
 function blendAffinities(profiles: AffinityMaps[]): AffinityMaps {
   const genres: Record<string, number> = {}
   const keywords: Record<string, number> = {}

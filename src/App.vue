@@ -20,6 +20,7 @@ import {
   buildRankedDeck,
   emptyWeights,
   getDislikedGenres,
+  getMemberSeedGroups,
   getTopAffinityGenres,
   getTopSeedSwipes,
   normalizeWeights,
@@ -222,23 +223,68 @@ const forYouDeck = computed(() => {
   })
 })
 
+function roundRobinSeeds(
+  groups: Array<Array<{ id: number; title: string }>>,
+  limit = 10
+): Array<{ id: number; title: string }> {
+  const picked: Array<{ id: number; title: string }> = []
+  const used = new Set<number>()
+  let round = 0
+  while (picked.length < limit) {
+    let addedAny = false
+    for (const group of groups) {
+      if (picked.length >= limit) break
+      const candidate = group[round]
+      if (!candidate) continue
+      addedAny = true
+      if (used.has(candidate.id)) continue
+      used.add(candidate.id)
+      picked.push(candidate)
+    }
+    if (!addedAny) break
+    round += 1
+  }
+  return picked
+}
+
 function getTasteHints() {
   const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
   const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
   const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
-  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10).map((s) => s.id)
-  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10).map((s) => s.id)
-  return { genres, excludeGenres, seedMovies, seedTv }
+  const movieGroups = getMemberSeedGroups(allSwipes.value, 'movie', 8)
+  const tvGroups = getMemberSeedGroups(allSwipes.value, 'tv', 8)
+  const seedMovies =
+    movieGroups.length > 1
+      ? roundRobinSeeds(movieGroups, 10).map((s) => s.id)
+      : getTopSeedSwipes(allSwipes.value, 'movie', 10).map((s) => s.id)
+  const seedTv =
+    tvGroups.length > 1
+      ? roundRobinSeeds(tvGroups, 10).map((s) => s.id)
+      : getTopSeedSwipes(allSwipes.value, 'tv', 10).map((s) => s.id)
+  const memberSeedMovies = movieGroups.map((g) => g.map((s) => s.id))
+  const memberSeedTv = tvGroups.map((g) => g.map((s) => s.id))
+  const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
+  return { genres, excludeGenres, seedMovies, seedTv, memberSeedMovies, memberSeedTv, excludeKeys }
 }
 
 function getForYouHints() {
   const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
   const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
   const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
-  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10)
-  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10)
+  const movieGroups = getMemberSeedGroups(allSwipes.value, 'movie', 8)
+  const tvGroups = getMemberSeedGroups(allSwipes.value, 'tv', 8)
+  const seedMovies =
+    movieGroups.length > 1
+      ? roundRobinSeeds(movieGroups, 10)
+      : getTopSeedSwipes(allSwipes.value, 'movie', 10)
+  const seedTv =
+    tvGroups.length > 1
+      ? roundRobinSeeds(tvGroups, 10)
+      : getTopSeedSwipes(allSwipes.value, 'tv', 10)
+  const memberSeedMovies = movieGroups.map((g) => g.map((s) => s.id))
+  const memberSeedTv = tvGroups.map((g) => g.map((s) => s.id))
   const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
-  return { genres, excludeGenres, seedMovies, seedTv, excludeKeys }
+  return { genres, excludeGenres, seedMovies, seedTv, memberSeedMovies, memberSeedTv, excludeKeys }
 }
 
 function mergeForYouItems(incoming: MediaItem[]) {

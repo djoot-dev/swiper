@@ -14,6 +14,9 @@ export interface CatalogRequestOptions {
   excludeGenres?: string[]
   seedMovies?: number[]
   seedTv?: number[]
+  memberSeedMovies?: number[][]
+  memberSeedTv?: number[][]
+  excludeKeys?: string[]
 }
 
 export interface ForYouSeed {
@@ -27,6 +30,8 @@ export interface ForYouRequestOptions {
   excludeGenres?: string[]
   seedMovies?: ForYouSeed[]
   seedTv?: ForYouSeed[]
+  memberSeedMovies?: number[][]
+  memberSeedTv?: number[][]
   excludeKeys?: string[]
 }
 
@@ -47,10 +52,29 @@ export async function fetchMediaCatalog(
   mediaType: MediaFilter,
   options: CatalogRequestOptions = {}
 ): Promise<CatalogResponse> {
-  const { page = 1, genres = [], excludeGenres = [], seedMovies = [], seedTv = [] } = options
+  const {
+    page = 1,
+    genres = [],
+    excludeGenres = [],
+    seedMovies = [],
+    seedTv = [],
+    memberSeedMovies = [],
+    memberSeedTv = [],
+    excludeKeys = [],
+  } = options
   try {
     const { data, error } = await supabase.functions.invoke('tmdb-proxy', {
-      body: { mediaType, page, genres, excludeGenres, seedMovies, seedTv },
+      body: {
+        mediaType,
+        page,
+        genres,
+        excludeGenres,
+        seedMovies,
+        seedTv,
+        memberSeedMovies,
+        memberSeedTv,
+        excludeKeys,
+      },
     })
     if (!error && Array.isArray(data?.items) && data.items.length > 0) {
       return {
@@ -85,6 +109,8 @@ export async function fetchForYouCatalog(
     excludeGenres = [],
     seedMovies = [],
     seedTv = [],
+    memberSeedMovies = [],
+    memberSeedTv = [],
     excludeKeys = [],
   } = options
   try {
@@ -97,6 +123,8 @@ export async function fetchForYouCatalog(
         excludeGenres,
         seedMovies,
         seedTv,
+        memberSeedMovies,
+        memberSeedTv,
         excludeKeys,
       },
     })

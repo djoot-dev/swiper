@@ -718,6 +718,100 @@ function mapGenreIds(mediaType: "movie" | "tv", genres: string[]): number[] {
   return [...new Set(ids)];
 }
 
+function normalizeMemberSeedGroups(
+  rawGroups: unknown,
+  fallbackSeedIds: number[]
+): number[][] {
+  const groups: number[][] = []
+  if (Array.isArray(rawGroups)) {
+    for (const g of rawGroups.slice(0, 4)) {
+      if (!Array.isArray(g)) continue
+      const ids = [...new Set(g.map((x) => Number(x)).filter((id) => Number.isFinite(id) && id > 0))].slice(0, 10)
+      if (ids.length > 0) groups.push(ids)
+    }
+  }
+  if (groups.length > 0) return groups
+  const fallback = [...new Set(fallbackSeedIds.filter((id) => Number.isFinite(id) && id > 0))].slice(0, 10)
+  return fallback.length > 0 ? [fallback] : []
+}
+
+async function fetchConsensusSemanticRows(
+  admin: SupabaseClient | null,
+  mediaType: "movie" | "tv",
+  rawMemberGroups: unknown,
+  fallbackSeedIds: number[],
+  excludeKeySet: Set<string>,
+  limit = 40
+): Promise<Array<CacheRow & { semantic_score?: number }>> {
+  if (!admin) return []
+  const groups = normalizeMemberSeedGroups(rawMemberGroups, fallbackSeedIds)
+  if (groups.length === 0) return []
+  const excludeKeys = [...excludeKeySet].slice(0, 2000)
+
+  // Single member (personal space or only one member has swiped this media type)
+  if (groups.length === 1) {
+    try {
+      const { data } = await admin.rpc("match_media_by_seeds", {
+        p_media_type: mediaType,
+        p_seed_ids: groups[0],
+        p_exclude_keys: excludeKeys,
+        p_limit: limit,
+      })
+      return Array.isArray(data) ? (data as Array<CacheRow & { semantic_score?: number }>) : []
+    } catch {
+      return []
+    }
+  }
+
+  // Multi-member shared space: run match_media_by_seeds per member and bias toward mutual appeal
+  const perMemberLimit = Math.max(limit, 50)
+  const memberResults = await Promise.all(
+    groups.map(async (seedIds) => {
+      try {
+        const { data } = await admin.rpc("match_media_by_seeds", {
+          p_media_type: mediaType,
+          p_seed_ids: seedIds,
+          p_exclude_keys: excludeKeys,
+          p_limit: perMemberLimit,
+        })
+        return Array.isArray(data) ? (data as Array<CacheRow & { semantic_score?: number }>) : []
+      } catch {
+        return []
+      }
+    })
+  )
+
+  const byId = new Map<number, { row: CacheRow; sims: number[] }>()
+  for (const list of memberResults) {
+    for (const raw of list) {
+      const id = Number(raw.tmdb_id)
+      if (!id || !raw.poster_path) continue
+      const sim = typeof raw.semantic_score === "number" ? raw.semantic_score : 0
+      const existing = byId.get(id)
+      if (existing) {
+        existing.sims.push(sim)
+      } else {
+        byId.set(id, { row: raw, sims: [sim] })
+      }
+    }
+  }
+
+  const blended: Array<CacheRow & { semantic_score: number }> = []
+  for (const { row, sims } of byId.values()) {
+    const avg = sims.reduce((a, b) => a + b, 0) / sims.length
+    const score =
+      sims.length >= 2
+        ? avg - (Math.max(...sims) - Math.min(...sims)) * 0.35 + 0.06
+        : avg * 0.72
+    blended.push({
+      ...row,
+      semantic_score: Math.max(0, Math.min(1, score)),
+    })
+  }
+
+  return blended.sort((a, b) => b.semantic_score - a.semantic_score).slice(0, limit)
+}
+
 async function fetchPool(
   admin: SupabaseClient | null,
   mediaType: "movie" | "tv",
@@ -725,6 +819,8 @@ async function fetchPool(
   genres: string[],
   excludeGenres: string[],
   seedIds: number[],
+  memberSeedGroups: unknown,
+  excludeKeySet: Set<string>,
   readToken?: string,
   apiKey?: string
 ) {
@@ -805,7 +901,12 @@ async function fetchPool(
     }
   }
 
-  const results = await Promise.all(tasks);
+  const semanticPromise =
+    admin && page <= 3
+      ? fetchConsensusSemanticRows(admin, mediaType, memberSeedGroups, seedIds, excludeKeySet, 30)
+      : Promise.resolve([]);
+
+  const [results, semanticRows] = await Promise.all([Promise.all(tasks), semanticPromise]);
   const byId = new Map<number, NormalizedItem>();
   for (const { items, fromSeed } of results) {
     for (const raw of items) {
@@ -821,6 +922,22 @@ async function fetchPool(
       const norm = normalize(mediaType, raw);
       if (fromSeed) norm.consensus_count = 1;
       byId.set(id, norm);
+    }
+  }
+
+  for (const raw of semanticRows) {
+    const id = Number(raw.tmdb_id);
+    if (!id || !raw.poster_path) continue;
+    if (excludeKeySet.has(`${mediaType}:${id}`)) continue;
+    const sim = typeof raw.semantic_score === "number" ? Number(raw.semantic_score.toFixed(4)) : 0;
+    const existing = byId.get(id);
+    if (existing) {
+      existing.semantic_score = Math.max(existing.semantic_score ?? 0, sim);
+    } else {
+      byId.set(id, {
+        ...rowToNormalized(raw),
+        semantic_score: sim,
+      });
     }
   }
 
@@ -842,6 +959,7 @@ async function fetchForYouPool(
   genres: string[],
   excludeGenres: string[],
   seeds: SeedInput[],
+  memberSeedGroups: unknown,
   excludeKeySet: Set<string>,
   readToken?: string,
   apiKey?: string
@@ -934,16 +1052,15 @@ async function fetchForYouPool(
   }
 
   const semanticPromise =
-    admin && page === 1 && limitedSeeds.length > 0
-      ? admin
-          .rpc("match_media_by_seeds", {
-            p_media_type: mediaType,
-            p_seed_ids: limitedSeeds.map((s) => s.id),
-            p_exclude_keys: [...excludeKeySet].slice(0, 2000),
-            p_limit: 40,
-          })
-          .then(({ data }) => (Array.isArray(data) ? data : []))
-          .catch(() => [])
+    admin && page === 1
+      ? fetchConsensusSemanticRows(
+          admin,
+          mediaType,
+          memberSeedGroups,
+          limitedSeeds.map((s) => s.id),
+          excludeKeySet,
+          40
+        )
       : Promise.resolve([]);
 
   const [seedResults, discoverResults, semanticRows] = await Promise.all([
@@ -1134,18 +1251,20 @@ Deno.serve(async (req: Request) => {
       const excludeGenres = Array.isArray(body.excludeGenres) ? (body.excludeGenres as string[]) : [];
       const seedMovies = Array.isArray(body.seedMovies) ? (body.seedMovies as SeedInput[]) : [];
       const seedTv = Array.isArray(body.seedTv) ? (body.seedTv as SeedInput[]) : [];
+      const memberSeedMovies = body.memberSeedMovies;
+      const memberSeedTv = body.memberSeedTv;
       const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
       const excludeKeySet = new Set(excludeKeys);
 
       const items = [];
       if (mediaType === "movie" || mediaType === "both") {
         items.push(
-          ...(await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, excludeKeySet, readToken, apiKey))
+          ...(await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey))
         );
       }
       if (mediaType === "tv" || mediaType === "both") {
         items.push(
-          ...(await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, excludeKeySet, readToken, apiKey))
+          ...(await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey))
         );
       }
       return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
@@ -1159,12 +1278,16 @@ Deno.serve(async (req: Request) => {
     const excludeGenres = Array.isArray(body.excludeGenres) ? (body.excludeGenres as string[]) : [];
     const seedMovies = Array.isArray(body.seedMovies) ? (body.seedMovies as number[]) : [];
     const seedTv = Array.isArray(body.seedTv) ? (body.seedTv as number[]) : [];
+    const memberSeedMovies = body.memberSeedMovies;
+    const memberSeedTv = body.memberSeedTv;
+    const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
+    const excludeKeySet = new Set(excludeKeys);
     const items = [];
     if (mediaType === "movie" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, readToken, apiKey)));
+      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey)));
     }
     if (mediaType === "tv" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, readToken, apiKey)));
+      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey)));
     }
     return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
