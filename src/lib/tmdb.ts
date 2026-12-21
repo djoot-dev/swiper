@@ -36,7 +36,10 @@ export interface EnrichedMetadata {
   keywords: string[]
   cast: string[]
   directors: string[]
+  writers: string[]
+  studios: string[]
   runtime: number | null
+  vote_count: number | null
   original_language: string
 }
 

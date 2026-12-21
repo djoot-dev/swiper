@@ -64,9 +64,12 @@ interface NormalizedItem {
   keywords: string[];
   cast: string[];
   directors: string[];
+  writers: string[];
+  studios: string[];
   release_year: number;
   runtime: number | null;
   vote_average: number;
+  vote_count: number | null;
   popularity: number;
   original_language: string;
   source: "tmdb";
@@ -86,9 +89,12 @@ interface CacheRow {
   keywords: string[] | null;
   cast_members: string[] | null;
   directors: string[] | null;
+  writers: string[] | null;
+  studios: string[] | null;
   release_year: number | null;
   runtime: number | null;
   vote_average: number | string | null;
+  vote_count: number | null;
   popularity: number | string | null;
   original_language: string | null;
   enriched_at: string | null;
@@ -123,9 +129,12 @@ function rowToNormalized(row: CacheRow): NormalizedItem {
     keywords: Array.isArray(row.keywords) ? row.keywords : [],
     cast: Array.isArray(row.cast_members) ? row.cast_members : [],
     directors: Array.isArray(row.directors) ? row.directors : [],
+    writers: Array.isArray(row.writers) ? row.writers : [],
+    studios: Array.isArray(row.studios) ? row.studios : [],
     release_year: row.release_year ?? 2024,
     runtime: row.runtime,
     vote_average: Number(row.vote_average ?? 0),
+    vote_count: typeof row.vote_count === "number" ? row.vote_count : null,
     popularity: Number(row.popularity ?? 0),
     original_language: row.original_language ?? "en",
     source: "tmdb",
@@ -148,9 +157,12 @@ function normalize(mediaType: "movie" | "tv", raw: Record<string, unknown>): Nor
     keywords: [],
     cast: [],
     directors: [],
+    writers: [],
+    studios: [],
     release_year: Number.isFinite(year) ? year : 2024,
     runtime: null,
     vote_average: Number(Number(raw.vote_average ?? 0).toFixed(1)),
+    vote_count: typeof raw.vote_count === "number" && Number.isFinite(raw.vote_count) ? Math.round(raw.vote_count) : null,
     popularity: Number(raw.popularity ?? 0),
     original_language: String(raw.original_language ?? "en"),
     source: "tmdb",
@@ -169,7 +181,7 @@ async function fetchCacheRowsByIds(
   const { data } = await admin
     .from("media_cache")
     .select(
-      "media_type, tmdb_id, title, overview, poster_path, backdrop_path, genres, keywords, cast_members, directors, release_year, runtime, vote_average, popularity, original_language, enriched_at, recommended_ids, recommendations_updated_at"
+      "media_type, tmdb_id, title, overview, poster_path, backdrop_path, genres, keywords, cast_members, directors, writers, studios, release_year, runtime, vote_average, vote_count, popularity, original_language, enriched_at, recommended_ids, recommendations_updated_at"
     )
     .eq("media_type", mediaType)
     .in("tmdb_id", unique.slice(0, 200));
@@ -197,9 +209,12 @@ async function upsertBasicCacheRows(admin: SupabaseClient | null, items: Normali
     keywords: it.keywords,
     cast_members: it.cast,
     directors: it.directors,
+    writers: it.writers,
+    studios: it.studios,
     release_year: it.release_year,
     runtime: it.runtime,
     vote_average: it.vote_average,
+    vote_count: it.vote_count,
     popularity: it.popularity,
     original_language: it.original_language,
     raw_source: "tmdb",
@@ -234,7 +249,10 @@ async function hydrateItemsFromCache(
       keywords: Array.isArray(cached.keywords) && cached.keywords.length > 0 ? cached.keywords : item.keywords,
       cast: Array.isArray(cached.cast_members) ? cached.cast_members : item.cast,
       directors: Array.isArray(cached.directors) ? cached.directors : item.directors,
+      writers: Array.isArray(cached.writers) ? cached.writers : item.writers,
+      studios: Array.isArray(cached.studios) ? cached.studios : item.studios,
       runtime: cached.runtime ?? item.runtime,
+      vote_count: typeof cached.vote_count === "number" ? cached.vote_count : item.vote_count,
       original_language: cached.original_language || item.original_language,
       enriched: true,
     };
@@ -296,6 +314,26 @@ async function enrichOneFromTmdb(
         .filter(Boolean)
         .slice(0, 2);
 
+  const writerJobs = new Set(["Screenplay", "Writer", "Story"]);
+  const writers = [
+    ...new Set(
+      ((data.credits?.crew ?? []) as Array<{ job?: string; name?: string }>)
+        .filter((c) => c.job && writerJobs.has(c.job) && c.name)
+        .map((c) => String(c.name).trim())
+        .filter(Boolean)
+    ),
+  ].slice(0, 2);
+
+  const networks = ((data.networks ?? []) as Array<{ name?: string }>)
+    .map((n) => String(n.name ?? "").trim())
+    .filter(Boolean);
+  const companies = ((data.production_companies ?? []) as Array<{ name?: string }>)
+    .map((p) => String(p.name ?? "").trim())
+    .filter(Boolean);
+  const studios = [
+    ...new Set(mediaType === "tv" ? [...networks, ...companies] : companies),
+  ].slice(0, 3);
+
   const runtime = mediaType === "movie"
     ? (typeof data.runtime === "number" && data.runtime > 0 ? data.runtime : null)
     : (Array.isArray(data.episode_run_time) && typeof data.episode_run_time[0] === "number"
@@ -320,9 +358,12 @@ async function enrichOneFromTmdb(
     keywords,
     cast,
     directors,
+    writers,
+    studios,
     release_year: Number.isFinite(year) ? year : 2024,
     runtime,
     vote_average: Number(Number(data.vote_average ?? 0).toFixed(1)),
+    vote_count: typeof data.vote_count === "number" && Number.isFinite(data.vote_count) ? Math.round(data.vote_count) : null,
     popularity: Number(data.popularity ?? 0),
     original_language: String(data.original_language ?? "en"),
   };
@@ -351,7 +392,10 @@ async function enrichBatchWithCache(
     keywords: string[];
     cast: string[];
     directors: string[];
+    writers: string[];
+    studios: string[];
     runtime: number | null;
+    vote_count: number | null;
     original_language: string;
   }> = [];
 
@@ -368,7 +412,10 @@ async function enrichBatchWithCache(
         keywords: Array.isArray(cached.keywords) ? cached.keywords : [],
         cast: Array.isArray(cached.cast_members) ? cached.cast_members : [],
         directors: Array.isArray(cached.directors) ? cached.directors : [],
+        writers: Array.isArray(cached.writers) ? cached.writers : [],
+        studios: Array.isArray(cached.studios) ? cached.studios : [],
         runtime: cached.runtime,
+        vote_count: typeof cached.vote_count === "number" ? cached.vote_count : null,
         original_language: cached.original_language ?? "en",
       });
     } else {
@@ -397,9 +444,12 @@ async function enrichBatchWithCache(
             keywords: data.keywords,
             cast_members: data.cast,
             directors: data.directors,
+            writers: data.writers,
+            studios: data.studios,
             runtime: data.runtime,
             original_language: data.original_language,
             vote_average: data.vote_average,
+            vote_count: data.vote_count,
             popularity: data.popularity,
             raw_source: "tmdb",
             enriched_at: nowIso,
@@ -420,9 +470,12 @@ async function enrichBatchWithCache(
             keywords: data.keywords,
             cast_members: data.cast,
             directors: data.directors,
+            writers: data.writers,
+            studios: data.studios,
             release_year: data.release_year,
             runtime: data.runtime,
             vote_average: data.vote_average,
+            vote_count: data.vote_count,
             popularity: data.popularity,
             original_language: data.original_language,
             raw_source: "tmdb",
@@ -443,7 +496,10 @@ async function enrichBatchWithCache(
         keywords: data.keywords,
         cast: data.cast,
         directors: data.directors,
+        writers: data.writers,
+        studios: data.studios,
         runtime: data.runtime,
+        vote_count: data.vote_count,
         original_language: data.original_language,
       });
     }

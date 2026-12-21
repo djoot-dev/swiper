@@ -201,7 +201,10 @@ const forYouDeck = computed(() => {
         keywords: item.keywords,
         cast: item.cast,
         directors: item.directors,
+        writers: item.writers,
+        studios: item.studios,
         runtime: item.runtime ?? existing.runtime,
+        vote_count: item.vote_count ?? existing.vote_count,
         enriched: true,
       })
     }
@@ -320,7 +323,10 @@ async function enrichForYouTop(maxItems = 12) {
         keywords: patch.keywords.length > 0 ? patch.keywords : item.keywords,
         cast: patch.cast,
         directors: patch.directors,
+        writers: patch.writers,
+        studios: patch.studios,
         runtime: patch.runtime ?? item.runtime,
+        vote_count: patch.vote_count ?? item.vote_count,
         original_language: patch.original_language || item.original_language,
         enriched: true,
       }
@@ -473,7 +479,10 @@ async function enrichUpcomingCandidates(maxItems = 12) {
       keywords: patch.keywords.length > 0 ? patch.keywords : item.keywords,
       cast: patch.cast,
       directors: patch.directors,
+      writers: patch.writers,
+      studios: patch.studios,
       runtime: patch.runtime ?? item.runtime,
+      vote_count: patch.vote_count ?? item.vote_count,
       original_language: patch.original_language || item.original_language,
       enriched: true,
     }

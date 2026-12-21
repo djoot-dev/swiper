@@ -30,6 +30,7 @@ export interface AffinityMaps {
   keywords: Record<string, number>
   decades: Record<string, number>
   people: Record<string, number>
+  studios: Record<string, number>
   languages: Record<string, number>
 }
 
@@ -192,6 +193,7 @@ function buildUserAffinity(
   const keywords: Record<string, TraitStats> = {}
   const decades: Record<string, TraitStats> = {}
   const people: Record<string, TraitStats> = {}
+  const studios: Record<string, TraitStats> = {}
   const languages: Record<string, TraitStats> = {}
 
   let totalPos = 0
@@ -212,8 +214,23 @@ function buildUserAffinity(
     const m = s.media_snapshot
     for (const g of m.genres ?? []) bumpStat(genres, g, posAdd, negAdd)
     for (const k of m.keywords ?? []) bumpStat(keywords, k, posAdd, negAdd)
-    for (const d of m.directors ?? []) bumpStat(people, d, posAdd * 1.25, negAdd * 1.25)
-    for (const c of m.cast ?? []) bumpStat(people, c, posAdd * 0.8, negAdd * 0.8)
+    for (const st of m.studios ?? []) bumpStat(studios, st, posAdd, negAdd)
+
+    // Dedupe people within a title using highest role weight so writer-directors aren't double-counted
+    const personWeights = new Map<string, number>()
+    for (const d of m.directors ?? []) {
+      personWeights.set(d, Math.max(personWeights.get(d) ?? 0, 1.25))
+    }
+    for (const w of m.writers ?? []) {
+      personWeights.set(w, Math.max(personWeights.get(w) ?? 0, 1.0))
+    }
+    for (const c of m.cast ?? []) {
+      personWeights.set(c, Math.max(personWeights.get(c) ?? 0, 0.8))
+    }
+    for (const [person, mult] of personWeights) {
+      bumpStat(people, person, posAdd * mult, negAdd * mult)
+    }
+
     if (m.original_language) {
       bumpStat(languages, m.original_language.toLowerCase(), posAdd, negAdd)
     }
@@ -228,6 +245,7 @@ function buildUserAffinity(
       keywords: finalizeStats(keywords, prior, 3),
       decades: finalizeStats(decades, prior, 6),
       people: finalizeStats(people, prior, 2),
+      studios: finalizeStats(studios, prior, 3),
       languages: finalizeStats(languages, prior, 6),
     },
     genreStats: genres,
@@ -251,6 +269,7 @@ function normalizeLegacyWeights(w: TasteWeights): AffinityMaps {
     keywords: norm(w.keywords, 6),
     decades: norm(w.decades, 10),
     people: norm(w.people, 4),
+    studios: {},
     languages: norm(w.languages, 10),
   }
 }
@@ -473,10 +492,11 @@ function blendAffinities(profiles: AffinityMaps[]): AffinityMaps {
   const keywords: Record<string, number> = {}
   const decades: Record<string, number> = {}
   const people: Record<string, number> = {}
+  const studios: Record<string, number> = {}
   const languages: Record<string, number> = {}
 
   if (profiles.length === 0) {
-    return { genres, keywords, decades, people, languages }
+    return { genres, keywords, decades, people, studios, languages }
   }
   if (profiles.length === 1) {
     return profiles[0]
@@ -508,9 +528,10 @@ function blendAffinities(profiles: AffinityMaps[]): AffinityMaps {
   blendField('keywords', keywords)
   blendField('decades', decades)
   blendField('people', people)
+  blendField('studios', studios)
   blendField('languages', languages)
 
-  return { genres, keywords, decades, people, languages }
+  return { genres, keywords, decades, people, studios, languages }
 }
 
 /**
@@ -554,7 +575,8 @@ export function buildRankedDeck(params: {
   const hasSignals =
     Object.values(blended.genres).some((v) => Math.abs(v) > 0.05) ||
     Object.values(blended.keywords).some((v) => Math.abs(v) > 0.05) ||
-    Object.values(blended.people).some((v) => Math.abs(v) > 0.05)
+    Object.values(blended.people).some((v) => Math.abs(v) > 0.05) ||
+    Object.values(blended.studios).some((v) => Math.abs(v) > 0.05)
 
   const candidates = catalog.filter((item) => {
     if (filter !== 'both' && item.media_type !== filter) return false
@@ -568,9 +590,16 @@ export function buildRankedDeck(params: {
     const consensusCount = item.consensus_count ?? 0
     const recommendedBy = item.recommended_by ?? []
 
-    // Quality base (cult gems aren't crushed by blockbusters thanks to log10 popularity)
+    // Quality base with Bayesian vote_count smoothing (falls back cleanly if vote_count is unavailable)
+    const ratingPrior = 6.4
+    const ratingSmoothing = 400
+    const vc = typeof item.vote_count === 'number' && item.vote_count >= 0 ? item.vote_count : null
+    const effectiveRating =
+      vc !== null
+        ? (item.vote_average * vc + ratingPrior * ratingSmoothing) / (vc + ratingSmoothing)
+        : item.vote_average
     const qualityBase =
-      (item.vote_average - 5.5) * 0.45 + Math.log10(Math.max(1, item.popularity)) * 0.2
+      (effectiveRating - 5.5) * 0.45 + Math.log10(Math.max(1, item.popularity)) * 0.2
     let score = qualityBase
 
     // 1. Genres: average across item genres (prevents 5-genre movies dominating 1-genre movies)
@@ -602,29 +631,56 @@ export function buildRankedDeck(params: {
       score += kwAvg * 1.8
     }
 
-    // 3. Directors / Creators & Cast
-    const matchedPeople: Array<{ name: string; val: number; isDirector: boolean }> = []
+    // 3. Directors / Creators, Writers, Cast & Studios
+    const matchedPeople: Array<{ name: string; val: number; role: 'director' | 'writer' | 'cast' }> = []
     const directors = item.directors ?? []
+    const directorSet = new Set(directors)
     if (directors.length > 0) {
       const dVals = directors.map((d) => {
         const val = blended.people[d] ?? 0
-        if (val > 0.2) matchedPeople.push({ name: d, val, isDirector: true })
+        if (val > 0.2) matchedPeople.push({ name: d, val, role: 'director' })
         return val
       })
       score += (dVals.reduce((a, b) => a + b, 0) / dVals.length) * 2.6
     }
 
-    const cast = item.cast ?? []
+    const writers = (item.writers ?? []).filter((w) => !directorSet.has(w))
+    const writerSet = new Set(writers)
+    if (writers.length > 0) {
+      const wVals = writers.map((w) => {
+        const val = blended.people[w] ?? 0
+        if (val > 0.2) matchedPeople.push({ name: w, val, role: 'writer' })
+        return val
+      })
+      score += (wVals.reduce((a, b) => a + b, 0) / wVals.length) * 1.8
+    }
+
+    const cast = (item.cast ?? []).filter((c) => !directorSet.has(c) && !writerSet.has(c))
     if (cast.length > 0) {
       const cVals = cast
         .map((c) => {
           const val = blended.people[c] ?? 0
-          if (val > 0.2) matchedPeople.push({ name: c, val, isDirector: false })
+          if (val > 0.2) matchedPeople.push({ name: c, val, role: 'cast' })
           return val
         })
         .sort((a, b) => Math.abs(b) - Math.abs(a))
         .slice(0, 2)
       score += (cVals.reduce((a, b) => a + b, 0) / cVals.length) * 1.4
+    }
+
+    const matchedStudios: Array<{ name: string; val: number }> = []
+    const studios = item.studios ?? []
+    if (studios.length > 0) {
+      const sVals = studios
+        .map((st) => {
+          const val = blended.studios[st] ?? 0
+          if (val > 0.2) matchedStudios.push({ name: st, val })
+          return val
+        })
+        .filter((val) => val !== 0)
+      if (sVals.length > 0) {
+        score += (sVals.reduce((a, b) => a + b, 0) / sVals.length) * 1.5
+      }
     }
 
     // 4. Language & Decade
@@ -658,6 +714,7 @@ export function buildRankedDeck(params: {
     matchedGenres.sort((a, b) => b.val - a.val)
     matchedKeywords.sort((a, b) => b.val - a.val)
     matchedPeople.sort((a, b) => b.val - a.val)
+    matchedStudios.sort((a, b) => b.val - a.val)
 
     let reason = 'Critically acclaimed pick'
     if (isShared && partnerLikes > 0) {
@@ -674,7 +731,14 @@ export function buildRankedDeck(params: {
       reason = `Because you liked ${recommendedBy[0]}`
     } else if (matchedPeople.length > 0) {
       const top = matchedPeople[0]
-      reason = top.isDirector ? `From ${top.name}` : `Features ${top.name}`
+      reason =
+        top.role === 'director'
+          ? `From ${top.name}`
+          : top.role === 'writer'
+            ? `Written by ${top.name}`
+            : `Features ${top.name}`
+    } else if (matchedStudios.length > 0) {
+      reason = `From ${matchedStudios[0].name}`
     } else if (matchedKeywords.length > 0) {
       const vibes = matchedKeywords.slice(0, 2).map((x) => x.k)
       reason = `Vibe: ${vibes.join(' · ')}`

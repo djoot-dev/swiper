@@ -15,9 +15,12 @@ export interface MediaItem {
   keywords: string[]
   cast?: string[]
   directors?: string[]
+  writers?: string[]
+  studios?: string[]
   release_year: number
   runtime: number | null
   vote_average: number
+  vote_count?: number | null
   popularity: number
   original_language: string
   source: 'tmdb' | 'mock'
