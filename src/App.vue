@@ -1101,7 +1101,7 @@ onUnmounted(() => unsubscribeRealtime())
   <div v-else class="flex h-full flex-col overflow-hidden bg-zinc-950">
     <!-- Header -->
     <header
-      class="relative z-30 flex items-center justify-between gap-1.5 border-b border-white/[0.06] bg-zinc-950/90 px-3 pb-2.5 backdrop-blur-md pt-safe sm:gap-2 sm:px-4"
+      class="sticky top-0 z-30 flex items-center justify-between gap-1.5 border-b border-white/[0.06] bg-zinc-950 px-3 pb-2.5 pt-safe sm:gap-2 sm:px-4"
     >
       <!-- Profile Switcher Pill -->
       <div class="relative min-w-0">

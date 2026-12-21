@@ -5,6 +5,7 @@
   body,
   #app {
     height: 100%;
+    color-scheme: dark;
     overscroll-behavior: none;
     background-color: #09090b;
     color: #f4f4f5;
