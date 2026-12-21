@@ -83,6 +83,14 @@ let realtimeChannel: RealtimeChannel | null = null
 
 const currentUserId = computed(() => session.value?.user.id ?? '')
 const userEmail = computed(() => session.value?.user.email ?? '')
+const currentDisplayName = computed(
+  () =>
+    members.value.find((m) => m.user_id === currentUserId.value)?.display_name ??
+    ''
+)
+const savingDisplayName = ref(false)
+const displayNameError = ref<string | null>(null)
+const displayNameSavedAt = ref(0)
 
 const activeProfile = computed(
   () => profiles.value.find((p) => p.id === activeProfileId.value) ?? null
@@ -972,6 +980,29 @@ async function handleRemoveSwipe(swipe: SwipeRecord) {
   )
 }
 
+async function handleUpdateDisplayName(name: string) {
+  const cleaned = name.trim()
+  if (!cleaned) return
+  savingDisplayName.value = true
+  displayNameError.value = null
+  try {
+    const { data, error } = await supabase.rpc('update_display_name', {
+      p_name: cleaned,
+    })
+    if (error) throw error
+    const updated = typeof data === 'string' && data ? data : cleaned
+    members.value = members.value.map((m) =>
+      m.user_id === currentUserId.value ? { ...m, display_name: updated } : m
+    )
+    displayNameSavedAt.value = Date.now()
+  } catch (e) {
+    displayNameError.value =
+      e instanceof Error ? e.message : 'Could not update display name.'
+  } finally {
+    savingDisplayName.value = false
+  }
+}
+
 async function handleCreateShared(name: string) {
   const { data, error } = await supabase.rpc('create_shared_profile', {
     p_name: name,
@@ -1278,10 +1309,15 @@ onUnmounted(() => unsubscribeRealtime())
         :active-profile-id="activeProfileId"
         :members="members"
         :user-email="userEmail"
+        :display-name="currentDisplayName"
+        :saving-display-name="savingDisplayName"
+        :display-name-error="displayNameError"
+        :display-name-saved-at="displayNameSavedAt"
         :current-user-id="currentUserId"
         :active-weights="myWeights"
         :swipe-count="mySwipes.length"
         @select="selectProfile"
+        @update-display-name="handleUpdateDisplayName"
         @create-shared="handleCreateShared"
         @join-shared="handleJoinShared"
         @leave-shared="handleLeaveShared"

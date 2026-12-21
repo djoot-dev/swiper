@@ -9,6 +9,7 @@ const emit = defineEmits<{
 }>()
 
 const mode = ref<'signin' | 'signup'>('signin')
+const displayName = ref('')
 const email = ref('')
 const password = ref('')
 const loading = ref(false)
@@ -25,9 +26,13 @@ async function submit() {
   loading.value = true
   try {
     if (mode.value === 'signup') {
+      const cleanedName = displayName.value.trim()
       const { data, error: signUpErr } = await supabase.auth.signUp({
         email: email.value.trim(),
         password: password.value,
+        ...(cleanedName
+          ? { options: { data: { display_name: cleanedName } } }
+          : {}),
       })
       if (signUpErr) throw signUpErr
       if (data.session) {
@@ -119,6 +124,23 @@ async function submit() {
         </div>
 
         <form class="space-y-4" @submit.prevent="submit">
+          <div v-if="mode === 'signup'">
+            <label
+              for="auth-name"
+              class="mb-1.5 block text-xs font-medium text-zinc-400"
+              >Name <span class="text-zinc-600">(optional)</span></label
+            >
+            <input
+              id="auth-name"
+              v-model="displayName"
+              type="text"
+              autocomplete="name"
+              maxlength="40"
+              placeholder="How others see you"
+              class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-3 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-amber-400/60 focus:ring-2 focus:ring-amber-400/20"
+            />
+          </div>
+
           <div>
             <label
               for="auth-email"

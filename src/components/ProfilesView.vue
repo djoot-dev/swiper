@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   User,
   Users,
@@ -11,6 +11,8 @@ import {
   Sparkles,
   Loader2,
   Trash2,
+  Pencil,
+  X,
 } from 'lucide-vue-next'
 import type { Profile, ProfileMember, TasteWeights } from '../types'
 import { topTraits } from '../lib/recommender'
@@ -20,6 +22,10 @@ const props = defineProps<{
   activeProfileId: string
   members: ProfileMember[]
   userEmail: string
+  displayName: string
+  savingDisplayName?: boolean
+  displayNameError?: string | null
+  displayNameSavedAt?: number
   currentUserId: string
   activeWeights: TasteWeights | null
   swipeCount: number
@@ -27,12 +33,45 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'select', profileId: string): void
+  (e: 'updateDisplayName', name: string): void
   (e: 'createShared', name: string): Promise<void>
   (e: 'joinShared', code: string): Promise<void>
   (e: 'leaveShared', profileId: string): Promise<void>
   (e: 'deleteShared', profileId: string): Promise<void>
   (e: 'signOut'): void
 }>()
+
+const editingName = ref(false)
+const nameInput = ref('')
+const nameSavedFlash = ref(false)
+
+watch(
+  () => props.displayNameSavedAt,
+  (ts) => {
+    if (!ts) return
+    editingName.value = false
+    nameSavedFlash.value = true
+    setTimeout(() => {
+      nameSavedFlash.value = false
+    }, 2000)
+  }
+)
+
+function startEditName() {
+  nameInput.value = props.displayName || ''
+  editingName.value = true
+}
+
+function cancelEditName() {
+  editingName.value = false
+  nameInput.value = props.displayName || ''
+}
+
+function submitDisplayName() {
+  const cleaned = nameInput.value.trim()
+  if (!cleaned) return
+  emit('updateDisplayName', cleaned)
+}
 
 const newName = ref('')
 const inviteInput = ref('')
@@ -420,23 +459,86 @@ async function copyCode(code: string) {
     </section>
 
     <!-- Account footer -->
-    <div
-      class="flex items-center justify-between rounded-2xl border border-white/10 bg-zinc-900/50 px-4 py-3"
+    <section
+      class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/50 px-4 py-3"
     >
-      <div class="min-w-0">
-        <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-          Signed in as
-        </p>
-        <p class="truncate text-xs text-zinc-200">{{ userEmail }}</p>
+      <div v-if="!editingName" class="flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <p class="truncate text-sm font-semibold text-white">
+              {{ displayName || 'Set your name' }}
+            </p>
+            <button
+              type="button"
+              class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/10 hover:text-amber-300"
+              title="Edit display name"
+              aria-label="Edit display name"
+              @click="startEditName"
+            >
+              <Pencil class="h-3 w-3" />
+            </button>
+            <span
+              v-if="nameSavedFlash"
+              class="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-400"
+            >
+              <Check class="h-3 w-3" />
+              Saved
+            </span>
+          </div>
+          <p class="truncate text-[11px] text-zinc-400">{{ userEmail }}</p>
+        </div>
+        <button
+          type="button"
+          class="flex shrink-0 items-center gap-1.5 rounded-xl bg-white/5 px-3 py-2 text-xs font-medium text-zinc-300 transition hover:bg-rose-500/15 hover:text-rose-200"
+          @click="emit('signOut')"
+        >
+          <LogOut class="h-3.5 w-3.5" />
+          Sign out
+        </button>
       </div>
-      <button
-        type="button"
-        class="flex items-center gap-1.5 rounded-xl bg-white/5 px-3 py-2 text-xs font-medium text-zinc-300 transition hover:bg-rose-500/15 hover:text-rose-200"
-        @click="emit('signOut')"
-      >
-        <LogOut class="h-3.5 w-3.5" />
-        Sign out
-      </button>
-    </div>
+
+      <form v-else class="space-y-2" @submit.prevent="submitDisplayName">
+        <label
+          for="display-name-input"
+          class="block text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+        >
+          Your name (shown in all spaces)
+        </label>
+        <div class="flex gap-1.5">
+          <input
+            id="display-name-input"
+            v-model="nameInput"
+            type="text"
+            maxlength="40"
+            placeholder="Your name"
+            class="min-w-0 flex-1 rounded-xl border border-white/10 bg-zinc-950/70 px-3 py-2 text-sm text-white placeholder-zinc-500 outline-none focus:border-amber-400/60"
+            autofocus
+          />
+          <button
+            type="submit"
+            :disabled="savingDisplayName || !nameInput.trim()"
+            class="flex shrink-0 items-center justify-center rounded-xl bg-amber-400 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+            aria-label="Save display name"
+          >
+            <Loader2 v-if="savingDisplayName" class="h-3.5 w-3.5 animate-spin" />
+            <Check v-else class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            class="flex shrink-0 items-center justify-center rounded-xl bg-white/5 px-2.5 py-2 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+            aria-label="Cancel editing name"
+            @click="cancelEditName"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <p
+          v-if="displayNameError"
+          class="text-xs text-rose-300"
+        >
+          {{ displayNameError }}
+        </p>
+      </form>
+    </section>
   </div>
 </template>
