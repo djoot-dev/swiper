@@ -228,4 +228,82 @@ describe('buildRankedDeck', () => {
     })
     expect(deck.some((i) => i.isExplore)).toBe(true)
   })
+
+  test('boosted genres match TMDB aliases (Science Fiction, Sci-Fi & Fantasy, Action & Adventure, Rom-Com) and float to top', () => {
+    const sciFiMovieRaw = makeItem({
+      tmdb_id: 201,
+      title: 'Interstellar',
+      genres: ['Science Fiction', 'Drama'],
+      vote_average: 7.2,
+    })
+    const sciFiTvCompound = makeItem({
+      tmdb_id: 202,
+      media_type: 'tv',
+      title: 'Dark',
+      genres: ['Sci-Fi & Fantasy', 'Mystery'],
+      vote_average: 7.2,
+    })
+    const dramaOnly = makeItem({
+      tmdb_id: 203,
+      title: 'Popular Drama',
+      genres: ['Drama'],
+      vote_average: 8.6,
+      popularity: 120,
+    })
+    const actionTv = makeItem({
+      tmdb_id: 204,
+      media_type: 'tv',
+      title: 'Andor',
+      genres: ['Action & Adventure', 'Drama'],
+      vote_average: 7.5,
+    })
+
+    const sciFiDeck = buildRankedDeck({
+      catalog: [dramaOnly, sciFiMovieRaw, sciFiTvCompound],
+      filter: 'both',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      boostedGenres: ['Sci-Fi'],
+      includeExplore: true,
+    })
+
+    expect(sciFiDeck.slice(0, 2).map((i) => i.tmdb_id).sort()).toEqual([201, 202])
+    expect(sciFiDeck[0]?.reason).toBe('Boosted: Sci-Fi')
+    expect(sciFiDeck[1]?.reason).toBe('Boosted: Sci-Fi')
+
+    const actionDeck = buildRankedDeck({
+      catalog: [dramaOnly, actionTv],
+      filter: 'both',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      boostedGenres: ['Action'],
+      includeExplore: false,
+    })
+    expect(actionDeck[0]?.tmdb_id).toBe(204)
+    expect(actionDeck[0]?.reason).toBe('Boosted: Action')
+  })
+
+  test('getDislikedGenres protects genre aliases when boosted', () => {
+    const likes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe(
+        'u1',
+        makeItem({ tmdb_id: 250 + i, title: `Drama ${i}`, genres: ['Drama'] }),
+        'like'
+      )
+    )
+    const dislikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe(
+        'u1',
+        makeItem({ tmdb_id: 300 + i, title: `SF ${i}`, genres: ['Science Fiction'] }),
+        'dislike'
+      )
+    )
+    const swipes = [...likes, ...dislikes]
+    expect(getDislikedGenres(swipes, [], 3)).toContain('Science Fiction')
+    expect(getDislikedGenres(swipes, ['Sci-Fi'], 3)).not.toContain('Science Fiction')
+  })
 })

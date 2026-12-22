@@ -26,6 +26,7 @@ export interface ApiDiscoverFilters {
 export interface CatalogRequestOptions {
   page?: number
   genres?: string[]
+  boostedGenres?: string[]
   excludeGenres?: string[]
   seedMovies?: number[]
   seedTv?: number[]
@@ -110,6 +111,7 @@ export async function fetchMediaCatalog(
   const {
     page = 1,
     genres = [],
+    boostedGenres = [],
     excludeGenres = [],
     seedMovies = [],
     seedTv = [],
@@ -125,6 +127,7 @@ export async function fetchMediaCatalog(
         mediaType,
         page,
         genres,
+        boostedGenres,
         excludeGenres,
         seedMovies,
         seedTv,

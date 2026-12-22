@@ -1,8 +1,10 @@
 import type {
   DiscoveryFilters,
+  EraFilter,
   MediaFilter,
   MediaItem,
   MediaType,
+  RuntimeFilter,
   ScoredMediaItem,
   SwipeAction,
   SwipeRecord,
@@ -322,13 +324,100 @@ export function getTasteSummary(swipes: SwipeRecord[]): TasteSummary {
   }
 }
 
+export interface NormalizedDiscoveryFilters {
+  eras: EraFilter[]
+  runtimes: RuntimeFilter[]
+  languages: string[]
+  watchProviders: number[]
+}
+
+const VALID_ERAS = new Set<EraFilter>(['2020s', '2010s', '2000s', 'classics'])
+const VALID_RUNTIMES = new Set<RuntimeFilter>(['short', 'medium', 'long', 'epic'])
+
+export function normalizeDiscoveryFilters(filters?: DiscoveryFilters | null): NormalizedDiscoveryFilters {
+  const eras = new Set<EraFilter>()
+  const runtimes = new Set<RuntimeFilter>()
+  const languages = new Set<string>()
+  const watchProviders = new Set<number>()
+
+  if (filters) {
+    if (Array.isArray(filters.eras)) {
+      for (const e of filters.eras) {
+        if (VALID_ERAS.has(e)) eras.add(e)
+      }
+    } else if (filters.era && filters.era !== 'any') {
+      if (filters.era === '2010s+') {
+        eras.add('2020s')
+        eras.add('2010s')
+      } else if (VALID_ERAS.has(filters.era)) {
+        eras.add(filters.era)
+      }
+    }
+
+    if (Array.isArray(filters.runtimes)) {
+      for (const r of filters.runtimes) {
+        if (VALID_RUNTIMES.has(r)) runtimes.add(r)
+      }
+    } else if (typeof filters.maxRuntime === 'number' && filters.maxRuntime > 0) {
+      if (filters.maxRuntime <= 100) {
+        runtimes.add('short')
+      } else if (filters.maxRuntime <= 125) {
+        runtimes.add('short')
+        runtimes.add('medium')
+      } else {
+        runtimes.add('short')
+        runtimes.add('medium')
+        runtimes.add('long')
+      }
+    }
+
+    if (Array.isArray(filters.languages)) {
+      for (const l of filters.languages) {
+        const cleaned = String(l).trim().toLowerCase()
+        if (cleaned && cleaned !== 'any') languages.add(cleaned)
+      }
+    } else if (filters.language && filters.language !== 'any') {
+      languages.add(filters.language.trim().toLowerCase())
+    }
+
+    if (Array.isArray(filters.watchProviders)) {
+      for (const id of filters.watchProviders) {
+        const num = Number(id)
+        if (Number.isFinite(num) && num > 0) watchProviders.add(num)
+      }
+    }
+  }
+
+  return {
+    eras: [...eras],
+    runtimes: [...runtimes],
+    languages: [...languages],
+    watchProviders: [...watchProviders],
+  }
+}
+
+function matchesEra(year: number, era: EraFilter): boolean {
+  if (era === '2020s') return year >= 2020
+  if (era === '2010s') return year >= 2010 && year <= 2019
+  if (era === '2000s') return year >= 2000 && year <= 2009
+  return year <= 1999
+}
+
+function matchesRuntime(runtime: number, bucket: RuntimeFilter): boolean {
+  if (bucket === 'short') return runtime <= 100
+  if (bucket === 'medium') return runtime >= 101 && runtime <= 125
+  if (bucket === 'long') return runtime >= 126 && runtime <= 150
+  return runtime >= 151
+}
+
 export function hasActiveDiscoveryFilters(filters?: DiscoveryFilters): boolean {
   if (!filters) return false
-  return Boolean(
-    (filters.era && filters.era !== 'any') ||
-      (typeof filters.maxRuntime === 'number' && filters.maxRuntime > 0) ||
-      (filters.language && filters.language !== 'any') ||
-      (filters.watchProviders && filters.watchProviders.length > 0)
+  const norm = normalizeDiscoveryFilters(filters)
+  return (
+    norm.eras.length > 0 ||
+    norm.runtimes.length > 0 ||
+    norm.languages.length > 0 ||
+    norm.watchProviders.length > 0
   )
 }
 
@@ -337,28 +426,29 @@ export function matchesDiscoveryFilters(
   filters?: DiscoveryFilters
 ): boolean {
   if (!filters) return true
-  if (filters.era === '2020s' && item.release_year < 2020) return false
-  if (filters.era === '2010s+' && item.release_year < 2010) return false
-  if (filters.era === '2000s' && (item.release_year < 2000 || item.release_year > 2009)) {
+  const norm = normalizeDiscoveryFilters(filters)
+
+  if (norm.eras.length > 0 && !norm.eras.some((era) => matchesEra(item.release_year, era))) {
     return false
   }
-  if (filters.era === 'classics' && item.release_year > 1999) return false
 
   if (
-    typeof filters.maxRuntime === 'number' &&
-    filters.maxRuntime > 0 &&
+    norm.runtimes.length > 0 &&
     typeof item.runtime === 'number' &&
     item.runtime > 0 &&
-    item.runtime > filters.maxRuntime
+    !norm.runtimes.some((bucket) => matchesRuntime(item.runtime as number, bucket))
   ) {
     return false
   }
 
-  if (filters.language && filters.language !== 'any') {
+  if (norm.languages.length > 0) {
     const itemLang = (item.original_language ?? '').toLowerCase()
-    if (filters.language === 'non-en') {
-      if (itemLang === 'en') return false
-    } else if (itemLang && itemLang !== filters.language.toLowerCase()) {
+    if (
+      itemLang &&
+      !norm.languages.some((lang) =>
+        lang === 'non-en' ? itemLang !== 'en' : itemLang === lang
+      )
+    ) {
       return false
     }
   }
@@ -378,21 +468,69 @@ export function getTopAffinityGenres(
     .map(([g]) => g)
 }
 
+const GENRE_ALIASES: Record<string, string[]> = {
+  'sci-fi': ['sci-fi', 'science fiction', 'sci-fi & fantasy'],
+  'science fiction': ['sci-fi', 'science fiction', 'sci-fi & fantasy'],
+  'sci-fi & fantasy': ['sci-fi', 'science fiction', 'fantasy', 'sci-fi & fantasy'],
+  fantasy: ['fantasy', 'sci-fi & fantasy'],
+  action: ['action', 'action & adventure'],
+  adventure: ['adventure', 'action & adventure'],
+  'action & adventure': ['action', 'adventure', 'action & adventure'],
+  war: ['war', 'war & politics'],
+  'war & politics': ['war', 'war & politics'],
+}
+
+function expandGenreAliases(genres: string[]): Set<string> {
+  const expanded = new Set<string>()
+  for (const raw of genres) {
+    const lower = raw.trim().toLowerCase()
+    if (!lower) continue
+    expanded.add(lower)
+    if (lower === 'rom-com') {
+      expanded.add('romance')
+      expanded.add('comedy')
+      continue
+    }
+    const aliases = GENRE_ALIASES[lower]
+    if (aliases) {
+      for (const a of aliases) expanded.add(a)
+    }
+  }
+  return expanded
+}
+
+function getMatchedBoostedGenres(itemGenres: string[], boostedGenres: string[]): string[] {
+  if (boostedGenres.length === 0 || itemGenres.length === 0) return []
+  const itemLower = new Set(itemGenres.map((g) => g.trim().toLowerCase()))
+  const matched: string[] = []
+  for (const boost of boostedGenres) {
+    const bLower = boost.trim().toLowerCase()
+    if (!bLower) continue
+    if (bLower === 'rom-com') {
+      if (itemLower.has('romance') && itemLower.has('comedy')) {
+        matched.push(boost)
+      }
+      continue
+    }
+    const aliases = GENRE_ALIASES[bLower] ?? [bLower]
+    if (aliases.some((a) => itemLower.has(a))) {
+      matched.push(boost)
+    }
+  }
+  return matched
+}
+
 export function getDislikedGenres(
   swipes: SwipeRecord[],
   excludeFromDrop: string[] = [],
   limit = 3
 ): string[] {
-  const protectedSet = new Set(excludeFromDrop)
-  if (protectedSet.has('Rom-Com')) {
-    protectedSet.add('Romance')
-    protectedSet.add('Comedy')
-  }
+  const protectedLower = expandGenreAliases(excludeFromDrop)
   const { affinity, genreCounts } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
   return Object.entries(affinity.genres)
     .filter(
       ([g, score]) =>
-        !protectedSet.has(g) &&
+        !protectedLower.has(g.trim().toLowerCase()) &&
         score <= -0.35 &&
         (genreCounts[g] ?? 0) >= 5
     )
@@ -675,7 +813,7 @@ export function buildRankedDeck(params: {
     return !mySwipedKeys.has(key)
   })
 
-  const scored: Array<ScoredMediaItem & { genreScore: number }> = candidates.map((item) => {
+  const scored: Array<ScoredMediaItem & { genreScore: number; matchesBoost: boolean }> = candidates.map((item) => {
     const key = `${item.media_type}:${item.tmdb_id}`
     const partnerLikes = partnerPositiveKeys.get(key) ?? 0
     const consensusCount = item.consensus_count ?? 0
@@ -794,16 +932,11 @@ export function buildRankedDeck(params: {
       score += Math.min(1, (semanticScore - 0.55) / 0.35) * 3.0
     }
 
-    // 6. Explicit Vibe Picker boost
-    if (boostedGenres.length > 0) {
-      const matchesRomCom =
-        boostedGenres.includes('Rom-Com') &&
-        item.genres.includes('Romance') &&
-        item.genres.includes('Comedy')
-      const matchesOther = item.genres.some((g) => boostedGenres.includes(g))
-      if (matchesRomCom || matchesOther) {
-        score += 1.2
-      }
+    // 6. Explicit Vibe Picker boost (alias-aware across TMDB movie & TV names)
+    const matchedBoosts = getMatchedBoostedGenres(item.genres, boostedGenres)
+    const matchesBoost = matchedBoosts.length > 0
+    if (matchesBoost) {
+      score += 5.5
     }
 
     // 7. Shared space partner bonus
@@ -822,6 +955,8 @@ export function buildRankedDeck(params: {
         partnerLikes > 1
           ? `${partnerLikes} members already liked this`
           : 'Partner liked this'
+    } else if (matchesBoost) {
+      reason = `Boosted: ${matchedBoosts.slice(0, 2).join(' · ')}`
     } else if (consensusCount >= 2) {
       reason =
         recommendedBy.length > 0
@@ -860,25 +995,30 @@ export function buildRankedDeck(params: {
       reason,
       matchPartnerCount: partnerLikes,
       genreScore: genreAvg,
+      matchesBoost,
     }
   })
 
-  if (!hasSignals && partnerPositiveKeys.size === 0) {
+  if (!hasSignals && partnerPositiveKeys.size === 0 && boostedGenres.length === 0) {
     return scored
       .sort((a, b) => b.popularity + b.vote_average * 3 - (a.popularity + a.vote_average * 3))
-      .map(({ genreScore: _gs, ...rest }) => rest)
+      .map(({ genreScore: _gs, matchesBoost: _mb, ...rest }) => rest)
   }
 
   const byScore = [...scored].sort((a, b) => b.score - a.score)
 
   if (!includeExplore) {
-    return byScore.map(({ genreScore: _gs, ...rest }) => rest)
+    return byScore.map(({ genreScore: _gs, matchesBoost: _mb, ...rest }) => rest)
   }
 
-  // Explore/wildcard pool respects negative tastes instead of blindly showing disliked genres
-  const byQuality = [...scored]
+  // Explore/wildcard pool respects negative tastes and active genre boosts
+  const baseQuality = [...scored]
     .filter((i) => i.genreScore >= -0.4 && i.score >= -0.5)
     .sort((a, b) => b.vote_average * 10 + Math.log10(b.popularity + 1) * 5 - (a.vote_average * 10 + Math.log10(a.popularity + 1) * 5))
+  const boostedQuality =
+    boostedGenres.length > 0 ? baseQuality.filter((i) => i.matchesBoost) : []
+  const byQuality =
+    boostedGenres.length > 0 && boostedQuality.length > 0 ? boostedQuality : baseQuality
 
   const result: ScoredMediaItem[] = []
   const used = new Set<string>()
@@ -889,7 +1029,7 @@ export function buildRankedDeck(params: {
     const pickExplore = (result.length + 1) % 3 === 0
     if (pickExplore && eIdx < byQuality.length) {
       while (eIdx < byQuality.length) {
-        const { genreScore: _gs, ...candidate } = byQuality[eIdx++]
+        const { genreScore: _gs, matchesBoost: _mb, ...candidate } = byQuality[eIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)
@@ -899,16 +1039,18 @@ export function buildRankedDeck(params: {
             reason:
               candidate.matchPartnerCount && candidate.matchPartnerCount > 0
                 ? candidate.reason
-                : candidate.consensus_count && candidate.consensus_count > 0
+                : boostedGenres.length > 0 && candidate.reason.startsWith('Boosted:')
                   ? candidate.reason
-                  : 'Wildcard discovery pick',
+                  : candidate.consensus_count && candidate.consensus_count > 0
+                    ? candidate.reason
+                    : 'Wildcard discovery pick',
           })
           break
         }
       }
     } else {
       while (sIdx < byScore.length) {
-        const { genreScore: _gs, ...candidate } = byScore[sIdx++]
+        const { genreScore: _gs, matchesBoost: _mb, ...candidate } = byScore[sIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)

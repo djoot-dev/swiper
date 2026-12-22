@@ -342,6 +342,7 @@ function buildDiscoveryHints() {
   const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
   return {
     genres,
+    boostedGenres: boostedGenres.value,
     excludeGenres,
     seedMovies,
     seedTv,
@@ -513,6 +514,7 @@ async function applyVibeBoost(selected: string[], nextFilters: DiscoveryFilters)
   forYouSeq++
   nextPage.value = 1
   hasMorePages.value = true
+  catalog.value = []
   pinnedCardKeys.value = []
   forYouCatalog.value = []
   forYouLoadedForProfile.value = ''
@@ -559,6 +561,7 @@ async function fetchNextCatalogPage(expectedSeq = deckLoadSeq): Promise<boolean>
   const res = await fetchMediaCatalog('both', {
     page: pageToFetch,
     genres: hints.genres,
+    boostedGenres: hints.boostedGenres,
     excludeGenres: hints.excludeGenres,
     seedMovies: hints.seedMovieIds,
     seedTv: hints.seedTvIds,

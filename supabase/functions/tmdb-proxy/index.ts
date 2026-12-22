@@ -18,6 +18,23 @@ const GENRES: Record<number, string> = {
   10765: "Sci-Fi & Fantasy", 10766: "Soap", 10767: "Talk", 10768: "War & Politics",
 };
 
+function normalizeGenreNames(rawGenres: unknown): string[] {
+  if (!Array.isArray(rawGenres)) return [];
+  const out: string[] = [];
+  for (const g of rawGenres as Array<{ id?: number; name?: string }>) {
+    const id = typeof g?.id === "number" ? g.id : undefined;
+    const mapped = id !== undefined ? GENRES[id] : undefined;
+    if (mapped) {
+      out.push(mapped);
+      continue;
+    }
+    const name = String(g?.name ?? "").trim();
+    if (!name) continue;
+    out.push(name === "Science Fiction" ? "Sci-Fi" : name);
+  }
+  return [...new Set(out)];
+}
+
 const MOVIE_GENRE_TO_ID: Record<string, number> = {
   Action: 28, Adventure: 12, Animation: 16, Comedy: 35, Crime: 80,
   Documentary: 99, Drama: 18, Family: 10751, Fantasy: 14, History: 36,
@@ -341,9 +358,7 @@ async function enrichOneFromTmdb(
         ? data.episode_run_time[0]
         : null);
 
-  const genres = ((data.genres ?? []) as Array<{ name?: string }>)
-    .map((g) => String(g.name ?? "").trim())
-    .filter(Boolean);
+  const genres = normalizeGenreNames(data.genres);
 
   const rawDate = String(data.release_date ?? data.first_air_date ?? "");
   const year = rawDate ? Number.parseInt(rawDate.slice(0, 4), 10) : 2024;
@@ -963,9 +978,7 @@ async function fetchMediaDetailsFromTmdb(
         ? data.episode_run_time[0]
         : null);
 
-  const genres = ((data.genres ?? []) as Array<{ name?: string }>)
-    .map((g) => String(g.name ?? "").trim())
-    .filter(Boolean);
+  const genres = normalizeGenreNames(data.genres);
 
   const overview = String(data.overview ?? "");
   const original_language = String(data.original_language ?? "en");
@@ -1207,12 +1220,15 @@ async function fetchPool(
   excludeKeySet: Set<string>,
   readToken?: string,
   apiKey?: string,
-  filters?: DiscoverFilters
+  filters?: DiscoverFilters,
+  boostedGenres: string[] = []
 ) {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
+  const boostedIds = mapGenreIds(mediaType, boostedGenres);
+  const hasExplicitBoost = boostedGenres.length > 0 && boostedIds.length > 0;
   const excludedIds = mapGenreIds(mediaType, excludeGenres)
-    .filter((id) => !mappedIds.includes(id))
+    .filter((id) => !mappedIds.includes(id) && !boostedIds.includes(id))
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
   const hasStrictFilters = Boolean(
@@ -1233,7 +1249,51 @@ async function fetchPool(
   ];
 
   const wantsRomCom = genres.includes("Rom-Com");
-  if (mediaType === "movie" && wantsRomCom) {
+  const boostedWantsRomCom = boostedGenres.includes("Rom-Com");
+  if (hasExplicitBoost) {
+    // When the user explicitly boosts genres, pull both popular and acclaimed pages
+    // for those genres instead of diluting with unrelated rotating buckets.
+    const otherBoosted = boostedGenres.filter((g) => g !== "Rom-Com");
+    const otherBoostedIds = mapGenreIds(mediaType, otherBoosted);
+    const boostedPopGenreParam =
+      mediaType === "movie" && boostedWantsRomCom && otherBoostedIds.length === 0
+        ? "10749,35"
+        : boostedIds.join("|");
+    const boostedPopParams: Record<string, string> = {
+      sort_by: "popularity.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "25" : "80",
+      with_genres: boostedPopGenreParam,
+      page: String(page),
+    };
+    if (withoutGenresParam) boostedPopParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(boostedPopParams, mediaType, filters);
+    tasks.push(tmdbList(endpoint, boostedPopParams, readToken, apiKey).then((items) => ({ items })));
+
+    const boostedTopParams: Record<string, string> = {
+      sort_by: "vote_count.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "30" : "150",
+      with_genres: boostedPopGenreParam,
+      page: String(page),
+    };
+    if (withoutGenresParam) boostedTopParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(boostedTopParams, mediaType, filters);
+    tasks.push(tmdbList(endpoint, boostedTopParams, readToken, apiKey).then((items) => ({ items })));
+
+    if (mediaType === "movie" && boostedWantsRomCom && otherBoostedIds.length > 0) {
+      const romComParams: Record<string, string> = {
+        sort_by: "vote_count.desc",
+        include_adult: "false",
+        "vote_count.gte": hasStrictFilters ? "30" : "150",
+        with_genres: "10749,35",
+        page: String(page),
+      };
+      if (withoutGenresParam) romComParams.without_genres = withoutGenresParam;
+      applyDiscoverFilters(romComParams, mediaType, filters);
+      tasks.push(tmdbList(endpoint, romComParams, readToken, apiKey).then((items) => ({ items })));
+    }
+  } else if (mediaType === "movie" && wantsRomCom) {
     const romComParams: Record<string, string> = {
       sort_by: "vote_count.desc",
       include_adult: "false",
@@ -1257,24 +1317,26 @@ async function fetchPool(
     tasks.push(tmdbList(endpoint, tunedParams, readToken, apiKey).then((items) => ({ items })));
   }
 
-  // Filter out diverse buckets that overlap with strongly disliked genres
-  const allBuckets = mediaType === "movie" ? DIVERSE_MOVIE_BUCKETS : DIVERSE_TV_BUCKETS;
-  const allowedBuckets = allBuckets.filter((b) => {
-    const parts = b.split(",").map((p) => Number.parseInt(p, 10));
-    return !parts.some((id) => excludedIds.includes(id));
-  });
-  const buckets = allowedBuckets.length > 0 ? allowedBuckets : allBuckets;
-  const bucket = buckets[(page - 1) % buckets.length];
-  const bucketParams: Record<string, string> = {
-    sort_by: "vote_count.desc",
-    include_adult: "false",
-    "vote_count.gte": hasStrictFilters ? "30" : "150",
-    with_genres: bucket,
-    page: String(Math.max(1, Math.ceil(page / buckets.length))),
-  };
-  if (withoutGenresParam) bucketParams.without_genres = withoutGenresParam;
-  applyDiscoverFilters(bucketParams, mediaType, filters);
-  tasks.push(tmdbList(endpoint, bucketParams, readToken, apiKey).then((items) => ({ items })));
+  // Filter out diverse buckets that overlap with strongly disliked genres (skip when user explicitly boosted)
+  if (!hasExplicitBoost) {
+    const allBuckets = mediaType === "movie" ? DIVERSE_MOVIE_BUCKETS : DIVERSE_TV_BUCKETS;
+    const allowedBuckets = allBuckets.filter((b) => {
+      const parts = b.split(",").map((p) => Number.parseInt(p, 10));
+      return !parts.some((id) => excludedIds.includes(id));
+    });
+    const buckets = allowedBuckets.length > 0 ? allowedBuckets : allBuckets;
+    const bucket = buckets[(page - 1) % buckets.length];
+    const bucketParams: Record<string, string> = {
+      sort_by: "vote_count.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "30" : "150",
+      with_genres: bucket,
+      page: String(Math.max(1, Math.ceil(page / buckets.length))),
+    };
+    if (withoutGenresParam) bucketParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(bucketParams, mediaType, filters);
+    tasks.push(tmdbList(endpoint, bucketParams, readToken, apiKey).then((items) => ({ items })));
+  }
 
   // Rotate through up to 2 seeds per page call for stronger personalization in Discover
   if (seedIds.length > 0 && !filters?.watchProviders?.length) {
@@ -1702,6 +1764,7 @@ Deno.serve(async (req: Request) => {
     const mediaType = (body.mediaType ?? "both") as "movie" | "tv" | "both";
     const page = Math.max(1, Number(body.page ?? 1));
     const genres = Array.isArray(body.genres) ? (body.genres as string[]) : [];
+    const boostedGenres = Array.isArray(body.boostedGenres) ? (body.boostedGenres as string[]) : [];
     const excludeGenres = Array.isArray(body.excludeGenres) ? (body.excludeGenres as string[]) : [];
     const seedMovies = Array.isArray(body.seedMovies) ? (body.seedMovies as number[]) : [];
     const seedTv = Array.isArray(body.seedTv) ? (body.seedTv as number[]) : [];
@@ -1711,10 +1774,10 @@ Deno.serve(async (req: Request) => {
     const excludeKeySet = new Set(excludeKeys);
     const items = [];
     if (mediaType === "movie" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters)));
+      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, boostedGenres)));
     }
     if (mediaType === "tv" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters)));
+      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, boostedGenres)));
     }
     return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
