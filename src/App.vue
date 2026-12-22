@@ -1150,9 +1150,14 @@ async function handleSwipe(
 }
 
 async function handleUpdateSwipeAction(item: MediaItem, action: SwipeAction) {
+  const existing = mySwipes.value.find(
+    (s) => s.media_type === item.media_type && s.tmdb_id === item.tmdb_id
+  )
+  if (existing?.action === action) return
   await handleSwipe(item, action, { recordUndo: false })
   if (action === 'like') showToast(`Added "${item.title}" to Liked`)
   else if (action === 'watchlist') showToast(`Saved "${item.title}" to Watchlist`)
+  else if (action === 'dislike') showToast(`Marked "${item.title}" as Nope`)
 }
 
 async function handleRemoveMedia(item: MediaItem) {

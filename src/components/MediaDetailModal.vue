@@ -104,6 +104,10 @@ function mergedItem(): MediaItem {
 }
 
 function choose(action: SwipeAction) {
+  if (props.currentAction === action) {
+    if (props.showRemove) emit('remove', mergedItem())
+    return
+  }
   emit('action', mergedItem(), action)
 }
 </script>
@@ -384,42 +388,48 @@ function choose(action: SwipeAction) {
         <div class="flex gap-2">
           <button
             type="button"
+            :aria-pressed="currentAction === 'dislike'"
             class="flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition"
             :class="
               currentAction === 'dislike'
-                ? 'border-rose-400/60 bg-rose-500/25 text-rose-200'
+                ? 'border-rose-400/70 bg-rose-500/30 text-rose-100 ring-1 ring-inset ring-rose-300/50 hover:bg-rose-500/20'
                 : 'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
             "
+            :title="currentAction === 'dislike' && showRemove ? 'Remove Nope' : undefined"
             @click="choose('dislike')"
           >
             <X class="h-4 w-4" />
-            Nope
+            {{ currentAction === 'dislike' ? 'Passed' : 'Nope' }}
           </button>
           <button
             type="button"
+            :aria-pressed="currentAction === 'watchlist'"
             class="flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition"
             :class="
               currentAction === 'watchlist'
-                ? 'border-sky-400/60 bg-sky-500/30 text-sky-100'
+                ? 'border-sky-400/70 bg-sky-500/35 text-sky-50 ring-1 ring-inset ring-sky-300/50 hover:bg-sky-500/25'
                 : 'border-sky-500/30 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
             "
+            :title="currentAction === 'watchlist' && showRemove ? 'Remove from Watchlist' : undefined"
             @click="choose('watchlist')"
           >
-            <Bookmark class="h-4 w-4" />
-            Watchlist
+            <Bookmark class="h-4 w-4" :class="currentAction === 'watchlist' ? 'fill-current' : ''" />
+            {{ currentAction === 'watchlist' ? 'Watchlisted' : 'Watchlist' }}
           </button>
           <button
             type="button"
+            :aria-pressed="currentAction === 'like'"
             class="flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition"
             :class="
               currentAction === 'like'
-                ? 'border-emerald-400/60 bg-emerald-500/30 text-emerald-100'
+                ? 'border-emerald-400/70 bg-emerald-500/35 text-emerald-50 ring-1 ring-inset ring-emerald-300/50 hover:bg-emerald-500/25'
                 : 'border-emerald-500/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
             "
+            :title="currentAction === 'like' && showRemove ? 'Remove Like' : undefined"
             @click="choose('like')"
           >
-            <Heart class="h-4 w-4" />
-            Liked
+            <Heart class="h-4 w-4" :class="currentAction === 'like' ? 'fill-current' : ''" />
+            {{ currentAction === 'like' ? 'Liked' : 'Like' }}
           </button>
           <button
             v-if="showRemove && currentAction"
