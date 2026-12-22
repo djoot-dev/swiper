@@ -65,9 +65,77 @@ const actionBusy = ref(false)
 const errorMsg = ref('')
 
 // Quick Spin state
+const REEL_CARD_WIDTH = 132
+const REEL_CARD_GAP = 12
+const REEL_STEP = REEL_CARD_WIDTH + REEL_CARD_GAP
+const REEL_LENGTH = 36
+const REEL_WINNER_INDEX = 31
+
 const spinWinner = ref<MediaItem | null>(null)
+const spinReel = ref<MediaItem[]>([])
+const spinActiveIndex = ref(0)
+const spinOffsetX = ref(0)
+const spinTickPulse = ref(false)
+const spinBurstKey = ref(0)
+const spinPoolSize = ref(0)
 const quickSpinning = ref(false)
 const showSpinResult = ref(false)
+const spinSettled = ref(false)
+
+interface SparkParticle {
+  id: number
+  dx: string
+  dy: string
+  rot: string
+  delay: string
+  color: string
+  size: string
+  round: boolean
+}
+
+const spinSparks = computed<SparkParticle[]>(() => {
+  // Deterministic burst keyed on spinBurstKey so every spin feels fresh
+  const palette = ['#fcd34d', '#fbbf24', '#f59e0b', '#fef3c7', '#fb7185', '#ffffff']
+  const seedBase = spinBurstKey.value * 97 + 13
+  const pseudo = (i: number) => {
+    const x = Math.sin(seedBase + i * 12.9898) * 43758.5453
+    return x - Math.floor(x)
+  }
+  return Array.from({ length: 24 }, (_, i) => {
+    const angle = (i / 24) * Math.PI * 2 + (pseudo(i) - 0.5) * 0.28
+    const dist = 78 + pseudo(i + 40) * 105
+    const dx = Math.round(Math.cos(angle) * dist)
+    const dy = Math.round(Math.sin(angle) * dist - 18)
+    const rot = Math.round((pseudo(i + 80) - 0.5) * 420)
+    const delay = Math.round(pseudo(i + 120) * 70)
+    const color = palette[i % palette.length]
+    const size = i % 3 === 0 ? '8px' : i % 3 === 1 ? '6px' : '5px'
+    return {
+      id: i,
+      dx: `${dx}px`,
+      dy: `${dy}px`,
+      rot: `${rot}deg`,
+      delay: `${delay}ms`,
+      color,
+      size,
+      round: i % 2 === 0,
+    }
+  })
+})
+
+const spinDisplayItem = computed<MediaItem | null>(() => {
+  if (spinReel.value.length > 0) {
+    const clamped = Math.max(0, Math.min(spinReel.value.length - 1, spinActiveIndex.value))
+    return spinReel.value[clamped] ?? spinWinner.value
+  }
+  return spinWinner.value
+})
+
+const reelTrackTransform = computed(() => {
+  // Position the center of card 0 at x=0 inside a 50%-centered anchor, then shift left by offset
+  const base = -(REEL_CARD_WIDTH / 2) - spinOffsetX.value
+  return `translate3d(${base}px, 0, 0)`
+})
 
 // Active session state
 const session = ref<MovieNightSession | null>(props.initialSession ?? null)
@@ -82,6 +150,9 @@ const tieBreakDone = ref(false)
 let channel: RealtimeChannel | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let spinTimer: ReturnType<typeof setTimeout> | null = null
+let quickSpinRaf: number | null = null
+let quickSpinTickTimer: ReturnType<typeof setTimeout> | null = null
+let quickSpinFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
 const memberNameById = computed(() => {
   const map = new Map<string, string>()
@@ -292,6 +363,28 @@ function startPolling(sessionId: string) {
   }, 2500)
 }
 
+function cancelQuickSpin() {
+  if (quickSpinRaf !== null) {
+    cancelAnimationFrame(quickSpinRaf)
+    quickSpinRaf = null
+  }
+  if (quickSpinTickTimer) {
+    clearTimeout(quickSpinTickTimer)
+    quickSpinTickTimer = null
+  }
+  if (quickSpinFallbackTimer) {
+    clearTimeout(quickSpinFallbackTimer)
+    quickSpinFallbackTimer = null
+  }
+  spinTickPulse.value = false
+  quickSpinning.value = false
+}
+
+function closeQuickSpin() {
+  cancelQuickSpin()
+  showSpinResult.value = false
+}
+
 function cleanupChannel() {
   if (pollTimer) {
     clearInterval(pollTimer)
@@ -301,6 +394,7 @@ function cleanupChannel() {
     clearTimeout(spinTimer)
     spinTimer = null
   }
+  cancelQuickSpin()
   if (channel) {
     supabase.removeChannel(channel)
     channel = null
@@ -604,27 +698,151 @@ function spinTieBreaker() {
   step()
 }
 
+function buildSpinReel(pool: MediaItem[]): { reel: MediaItem[]; winner: MediaItem; winnerIndex: number } {
+  if (pool.length === 1) {
+    return { reel: [pool[0]], winner: pool[0], winnerIndex: 0 }
+  }
+
+  // Draw in shuffled passes so we cover as many distinct titles as possible with no adjacent repeats
+  const reel: MediaItem[] = []
+  let bag: MediaItem[] = []
+  while (reel.length < REEL_LENGTH) {
+    if (bag.length === 0) {
+      bag = [...pool]
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        ;[bag[i], bag[j]] = [bag[j], bag[i]]
+      }
+      // Avoid repeating the previous item at the boundary between passes
+      if (reel.length > 0 && bag.length > 1 && mediaKey(bag[0]) === mediaKey(reel[reel.length - 1])) {
+        const swapIdx = 1 + Math.floor(Math.random() * (bag.length - 1))
+        ;[bag[0], bag[swapIdx]] = [bag[swapIdx], bag[0]]
+      }
+    }
+    const next = bag.shift()!
+    reel.push(next)
+  }
+
+  return {
+    reel,
+    winner: reel[REEL_WINNER_INDEX],
+    winnerIndex: REEL_WINNER_INDEX,
+  }
+}
+
+function triggerTickPulse() {
+  spinTickPulse.value = false
+  if (quickSpinTickTimer) clearTimeout(quickSpinTickTimer)
+  spinTickPulse.value = true
+  quickSpinTickTimer = setTimeout(() => {
+    spinTickPulse.value = false
+  }, 90)
+  try {
+    navigator.vibrate?.(6)
+  } catch {
+    // Haptics not supported
+  }
+}
+
 function runQuickSpin() {
   const pool = buildRunoffDeck(props.matchEntries, { ...setupFilters.value, deckSize: null })
   if (pool.length === 0) {
     errorMsg.value = 'No matches fit those filters.'
     return
   }
+
+  cancelQuickSpin()
   errorMsg.value = ''
   showSpinResult.value = true
-  quickSpinning.value = true
-  let ticks = 0
-  const maxTicks = 10
-  const step = () => {
-    spinWinner.value = pool[Math.floor(Math.random() * pool.length)]
-    ticks += 1
-    if (ticks < maxTicks) {
-      setTimeout(step, 55 + ticks * 12)
-    } else {
-      quickSpinning.value = false
+  spinSettled.value = false
+  spinPoolSize.value = pool.length
+
+  const { reel, winner, winnerIndex } = buildSpinReel(pool)
+  spinReel.value = reel
+  spinWinner.value = winner
+  spinActiveIndex.value = 0
+  spinOffsetX.value = 0
+
+  // Preload unique posters in the reel so frames flash crisply at high speed
+  const seenUrls = new Set<string>()
+  for (const item of reel) {
+    const url = posterUrl(item.poster_path)
+    if (url && !seenUrls.has(url)) {
+      seenUrls.add(url)
+      const img = new Image()
+      img.src = url
     }
   }
-  step()
+
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+  const finishSpin = () => {
+    spinOffsetX.value = winnerIndex * REEL_STEP
+    spinActiveIndex.value = winnerIndex
+    quickSpinning.value = false
+    spinSettled.value = true
+    spinBurstKey.value += 1
+    try {
+      navigator.vibrate?.([16, 28, 24])
+    } catch {
+      // Haptics not supported
+    }
+  }
+
+  if (pool.length === 1 || prefersReduced) {
+    quickSpinning.value = true
+    quickSpinFallbackTimer = setTimeout(finishSpin, prefersReduced ? 120 : 280)
+    return
+  }
+
+  quickSpinning.value = true
+  const targetX = winnerIndex * REEL_STEP
+  // Authentic slight roulette overshoot that clicks back into dead center
+  const overshootSign = Math.random() > 0.5 ? 1 : -1
+  const overshootX = overshootSign * (14 + Math.random() * 14)
+  const durationMs = 2250
+  const startTime = performance.now()
+  let lastTickIndex = 0
+
+  const animate = (now: number) => {
+    const elapsed = now - startTime
+    const t = Math.min(1, elapsed / durationMs)
+
+    let currentX: number
+    if (t < 0.88) {
+      // Fast burst through the first ~80% of the reel, then dramatic deceleration
+      const p = t / 0.88
+      const eased = 1 - Math.pow(1 - p, 4.1)
+      currentX = eased * (targetX + overshootX)
+    } else {
+      // Crisp magnetic settle back to dead center
+      const p = (t - 0.88) / 0.12
+      const settle = 1 - Math.pow(1 - p, 3)
+      currentX = targetX + overshootX * (1 - settle)
+    }
+
+    spinOffsetX.value = currentX
+    const idx = Math.max(0, Math.min(reel.length - 1, Math.round(currentX / REEL_STEP)))
+    if (idx !== lastTickIndex) {
+      lastTickIndex = idx
+      spinActiveIndex.value = idx
+      // Keep haptic/pulse crisp without firing faster than human perception during peak burst
+      if (t > 0.18 || idx % 2 === 0) {
+        triggerTickPulse()
+      }
+    }
+
+    if (t < 1) {
+      quickSpinRaf = requestAnimationFrame(animate)
+    } else {
+      quickSpinRaf = null
+      finishSpin()
+    }
+  }
+
+  quickSpinRaf = requestAnimationFrame(animate)
 }
 
 function voteChipClass(vote?: MovieNightVoteValue): string {
@@ -894,44 +1112,194 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
     </div>
 
     <!-- PHASE: QUICK SPIN RESULT -->
-    <div v-else-if="phase === 'spin'" class="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-6">
-      <motion.div
-        v-if="spinWinner"
-        :key="quickSpinning ? 'spinning' : mediaKey(spinWinner)"
-        :initial="{ scale: 0.94, opacity: 0.85 }"
-        :animate="{ scale: 1, opacity: 1 }"
-        :transition="{ type: 'spring', stiffness: 320, damping: 24 }"
-        class="w-full max-w-xs rounded-[28px] border border-amber-400/35 bg-zinc-900 p-5 text-center shadow-2xl"
-      >
-        <p class="mb-3 inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-amber-300">
-          <Shuffle class="h-3.5 w-3.5" :class="quickSpinning ? 'animate-spin' : ''" />
-          {{ quickSpinning ? 'Picking…' : "Tonight's Pick" }}
-        </p>
+    <div v-else-if="phase === 'spin'" class="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center overflow-hidden py-6">
+      <template v-if="spinWinner">
+        <!-- Header pill -->
+        <motion.p
+          :key="quickSpinning ? 'spinning-label' : `winner-label-${spinBurstKey}`"
+          :initial="{ opacity: 0, y: -6, scale: 0.94 }"
+          :animate="{ opacity: 1, y: 0, scale: 1 }"
+          :transition="{ type: 'spring', stiffness: 380, damping: 24 }"
+          class="mb-4 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-widest transition-colors"
+          :class="
+            quickSpinning
+              ? 'border-amber-400/25 bg-amber-400/10 text-amber-300'
+              : 'border-amber-300/60 bg-amber-400/20 text-amber-200 shadow-[0_0_24px_rgba(251,191,36,0.28)]'
+          "
+        >
+          <Shuffle v-if="quickSpinning" class="h-3.5 w-3.5 animate-spin" />
+          <Sparkles v-else class="h-3.5 w-3.5 text-amber-300" />
+          {{ quickSpinning ? `Spinning ${spinPoolSize} titles…` : "Tonight's Pick" }}
+        </motion.p>
 
-        <div class="mx-auto mb-3 aspect-[2/3] w-44 overflow-hidden rounded-2xl bg-zinc-800 shadow-lg">
-          <img
-            v-if="posterUrl(spinWinner.poster_path)"
-            :src="posterUrl(spinWinner.poster_path)!"
-            :alt="spinWinner.title"
-            class="h-full w-full object-cover"
+        <!-- Horizontal Poster Reel -->
+        <div class="relative flex w-full items-center justify-center py-4">
+          <!-- Radial winner spotlight halo -->
+          <div
+            class="pointer-events-none absolute h-64 w-64 rounded-full transition-all duration-500"
+            :class="
+              spinSettled
+                ? 'scale-110 bg-[radial-gradient(circle,rgba(251,191,36,0.34)_0%,rgba(251,191,36,0.08)_45%,transparent_72%)] opacity-100'
+                : 'scale-90 bg-[radial-gradient(circle,rgba(251,191,36,0.16)_0%,transparent_70%)] opacity-70'
+            "
           />
-          <div v-else class="flex h-full w-full items-center justify-center p-4 text-sm font-bold text-zinc-400">
-            {{ spinWinner.title }}
+
+          <!-- Expanding pulse ring on winner lock-in -->
+          <div
+            v-if="spinSettled"
+            :key="`ring-${spinBurstKey}`"
+            class="spin-winner-ring pointer-events-none absolute h-[214px] w-[148px] rounded-[22px] border-2 border-amber-300/80"
+          />
+
+          <!-- Confetti / spark burst on winner reveal -->
+          <div
+            v-if="spinSettled"
+            :key="`sparks-${spinBurstKey}`"
+            class="pointer-events-none absolute left-1/2 top-1/2 z-30 h-0 w-0"
+          >
+            <span
+              v-for="spark in spinSparks"
+              :key="spark.id"
+              class="spin-spark absolute left-0 top-0 block"
+              :class="spark.round ? 'rounded-full' : 'rounded-[2px]'"
+              :style="{
+                width: spark.size,
+                height: spark.size,
+                backgroundColor: spark.color,
+                boxShadow: `0 0 8px ${spark.color}`,
+                '--dx': spark.dx,
+                '--dy': spark.dy,
+                '--rot': spark.rot,
+                '--delay': spark.delay,
+              }"
+            />
           </div>
+
+          <!-- Top & bottom marquee gold selector chevrons -->
+          <div
+            class="pointer-events-none absolute top-0 left-1/2 z-20 -translate-x-1/2 transition-transform duration-75"
+            :class="[
+              spinTickPulse ? 'scale-125' : 'scale-100',
+              spinSettled ? 'text-amber-300 drop-shadow-[0_0_8px_rgba(251,191,36,0.9)]' : 'text-amber-400/90',
+            ]"
+          >
+            <svg width="16" height="10" viewBox="0 0 16 10" fill="currentColor" aria-hidden="true">
+              <path d="M8 10L0 0h16L8 10z" />
+            </svg>
+          </div>
+          <div
+            class="pointer-events-none absolute bottom-0 left-1/2 z-20 -translate-x-1/2 transition-transform duration-75"
+            :class="[
+              spinTickPulse ? 'scale-125' : 'scale-100',
+              spinSettled ? 'text-amber-300 drop-shadow-[0_0_8px_rgba(251,191,36,0.9)]' : 'text-amber-400/90',
+            ]"
+          >
+            <svg width="16" height="10" viewBox="0 0 16 10" fill="currentColor" aria-hidden="true">
+              <path d="M8 0l8 10H0L8 0z" />
+            </svg>
+          </div>
+
+          <!-- Edge-masked track viewport -->
+          <div
+            class="spin-reel-mask relative h-[222px] w-full overflow-hidden"
+          >
+            <div class="absolute left-1/2 top-1/2 -translate-y-1/2">
+              <div
+                class="flex items-center will-change-transform"
+                :style="{
+                  gap: `${REEL_CARD_GAP}px`,
+                  transform: reelTrackTransform,
+                }"
+              >
+                <div
+                  v-for="(item, idx) in spinReel"
+                  :key="`${idx}-${mediaKey(item)}`"
+                  class="relative shrink-0 overflow-hidden rounded-2xl border bg-zinc-800 transition-all duration-200"
+                  :class="[
+                    idx === spinActiveIndex && spinSettled
+                      ? 'z-10 scale-[1.08] border-amber-300 shadow-[0_0_36px_rgba(251,191,36,0.45)]'
+                      : idx === spinActiveIndex
+                        ? 'z-10 scale-[1.03] border-amber-400/60 shadow-xl'
+                        : spinSettled
+                          ? 'scale-90 border-white/5 opacity-25 blur-[1.5px]'
+                          : 'scale-[0.94] border-white/10 opacity-55',
+                  ]"
+                  :style="{
+                    width: `${REEL_CARD_WIDTH}px`,
+                    aspectRatio: '2 / 3',
+                  }"
+                  @click="spinSettled && idx === spinActiveIndex ? (selectedDetail = spinWinner) : undefined"
+                >
+                  <img
+                    v-if="posterUrl(item.poster_path)"
+                    :src="posterUrl(item.poster_path)!"
+                    :alt="item.title"
+                    referrerpolicy="no-referrer"
+                    class="h-full w-full object-cover"
+                    :class="spinSettled && idx === spinActiveIndex ? 'cursor-pointer' : ''"
+                  />
+                  <div
+                    v-else
+                    class="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-950 p-3 text-center text-xs font-bold text-zinc-300"
+                  >
+                    {{ item.title }}
+                  </div>
+
+                  <!-- Diagonal marquee-gold shimmer sweep on winner -->
+                  <div
+                    v-if="spinSettled && idx === spinActiveIndex"
+                    :key="`shimmer-${spinBurstKey}`"
+                    class="spin-shimmer pointer-events-none absolute inset-0"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Center reticle frame overlay -->
+          <div
+            class="pointer-events-none absolute left-1/2 top-1/2 z-10 h-[206px] w-[140px] -translate-x-1/2 -translate-y-1/2 rounded-[18px] border-2 transition-all duration-150"
+            :class="
+              spinSettled
+                ? 'border-amber-300/0'
+                : spinTickPulse
+                  ? 'scale-[1.02] border-amber-300/90 shadow-[0_0_24px_rgba(251,191,36,0.45)]'
+                  : 'border-amber-400/50 shadow-[0_0_14px_rgba(251,191,36,0.18)]'
+            "
+          />
         </div>
 
-        <h3 class="truncate text-lg font-bold text-white">{{ spinWinner.title }}</h3>
-        <p class="mt-0.5 text-xs text-zinc-400">
-          {{ spinWinner.release_year }}
-          <span v-if="spinWinner.runtime"> · {{ spinWinner.runtime }}m</span>
-          · ★ {{ Number(spinWinner.vote_average ?? 0).toFixed(1) }}
-        </p>
+        <!-- Live flashing title / settled winner details -->
+        <motion.div
+          v-if="spinDisplayItem"
+          :key="spinSettled ? `meta-win-${spinBurstKey}` : `meta-spin`"
+          :initial="spinSettled ? { opacity: 0, y: 10, scale: 0.96 } : false"
+          :animate="{ opacity: 1, y: 0, scale: 1 }"
+          :transition="{ type: 'spring', stiffness: 360, damping: 24 }"
+          class="mt-3 w-full max-w-xs px-4 text-center"
+        >
+          <h3 class="truncate text-xl font-bold text-white">
+            {{ spinDisplayItem.title }}
+          </h3>
+          <p class="mt-0.5 text-xs text-zinc-400">
+            {{ spinDisplayItem.release_year }}
+            <span v-if="spinDisplayItem.runtime"> · {{ spinDisplayItem.runtime }}m</span>
+            · ★ {{ Number(spinDisplayItem.vote_average ?? 0).toFixed(1) }}
+          </p>
+          <p
+            v-if="spinSettled && spinDisplayItem.genres?.length"
+            class="mt-1.5 truncate text-[11px] font-medium text-amber-300/80"
+          >
+            {{ spinDisplayItem.genres.slice(0, 3).join(' · ') }}
+          </p>
+        </motion.div>
 
-        <div class="mt-5 flex flex-col gap-2">
+        <!-- Actions -->
+        <div class="mt-6 flex w-full max-w-xs flex-col gap-2 px-4">
           <button
             type="button"
             :disabled="quickSpinning"
-            class="w-full rounded-xl bg-gradient-to-r from-amber-300 to-amber-500 py-2.5 text-xs font-bold text-zinc-950 transition hover:from-amber-200 hover:to-amber-400 disabled:opacity-50"
+            class="w-full rounded-xl bg-gradient-to-r from-amber-300 to-amber-500 py-3 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-200 hover:to-amber-400 active:scale-[0.98] disabled:opacity-40"
             @click="selectedDetail = spinWinner"
           >
             Details & Where to Watch
@@ -939,22 +1307,23 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           <div class="flex gap-2">
             <button
               type="button"
-              class="flex-1 rounded-xl border border-white/10 bg-white/5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
-              @click="showSpinResult = false"
+              class="flex-1 rounded-xl border border-white/10 bg-white/5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 active:scale-[0.98]"
+              @click="closeQuickSpin"
             >
               ← Back
             </button>
             <button
               type="button"
               :disabled="quickSpinning"
-              class="flex-1 rounded-xl border border-amber-400/35 bg-amber-400/15 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25 disabled:opacity-50"
+              class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-400/15 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25 active:scale-[0.98] disabled:opacity-40"
               @click="runQuickSpin"
             >
+              <Shuffle class="h-3.5 w-3.5" :class="quickSpinning ? 'animate-spin' : ''" />
               Spin again
             </button>
           </div>
         </div>
-      </motion.div>
+      </template>
     </div>
 
     <!-- PHASE: LOBBY -->
@@ -1333,3 +1702,69 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
     />
   </div>
 </template>
+
+<style scoped>
+.spin-reel-mask {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 18%, black 82%, transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, black 18%, black 82%, transparent 100%);
+}
+
+@keyframes spin-spark-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.3) rotate(0deg);
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(1.05) rotate(var(--rot));
+  }
+}
+
+.spin-spark {
+  animation: spin-spark-burst 820ms cubic-bezier(0.16, 1, 0.3, 1) var(--delay, 0ms) both;
+}
+
+@keyframes spin-winner-ring-pop {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.28);
+  }
+}
+
+.spin-winner-ring {
+  animation: spin-winner-ring-pop 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes spin-shimmer-sweep {
+  0% {
+    transform: translateX(-130%) skewX(-20deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(160%) skewX(-20deg);
+    opacity: 0;
+  }
+}
+
+.spin-shimmer {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(254, 243, 199, 0.08) 35%,
+    rgba(253, 224, 71, 0.45) 50%,
+    rgba(254, 243, 199, 0.08) 65%,
+    transparent 100%
+  );
+  animation: spin-shimmer-sweep 760ms ease-out 80ms both;
+}
+</style>
