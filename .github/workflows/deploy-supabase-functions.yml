@@ -25,4 +25,4 @@ jobs:
       - name: Deploy tmdb-proxy
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-        run: supabase functions deploy tmdb-proxy --project-ref nmfuyldsocydurfqxina
+        run: supabase functions deploy tmdb-proxy --remote=nmfuyldsocydurfqxina --yes
