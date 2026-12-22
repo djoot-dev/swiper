@@ -84,13 +84,13 @@ export type RuntimeFilter = 'short' | 'medium' | 'long' | 'epic'
 
 export interface DiscoveryFilters {
   eras?: EraFilter[]
-  runtimes?: RuntimeFilter[]
+  maxRuntime?: number | null
   languages?: string[]
   watchProviders?: number[]
-  /** @deprecated Legacy single-select fields migrated automatically via normalizeDiscoveryFilters */
+  /** @deprecated Legacy fields migrated automatically via normalizeDiscoveryFilters */
   era?: 'any' | '2020s' | '2010s+' | '2000s' | 'classics'
   /** @deprecated */
-  maxRuntime?: number | null
+  runtimes?: RuntimeFilter[]
   /** @deprecated */
   language?: string
 }

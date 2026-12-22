@@ -4,7 +4,6 @@ import type {
   MediaFilter,
   MediaItem,
   MediaType,
-  RuntimeFilter,
   ScoredMediaItem,
   SwipeAction,
   SwipeRecord,
@@ -326,17 +325,16 @@ export function getTasteSummary(swipes: SwipeRecord[]): TasteSummary {
 
 export interface NormalizedDiscoveryFilters {
   eras: EraFilter[]
-  runtimes: RuntimeFilter[]
+  maxRuntime: number | null
   languages: string[]
   watchProviders: number[]
 }
 
 const VALID_ERAS = new Set<EraFilter>(['2020s', '2010s', '2000s', 'classics'])
-const VALID_RUNTIMES = new Set<RuntimeFilter>(['short', 'medium', 'long', 'epic'])
 
 export function normalizeDiscoveryFilters(filters?: DiscoveryFilters | null): NormalizedDiscoveryFilters {
   const eras = new Set<EraFilter>()
-  const runtimes = new Set<RuntimeFilter>()
+  let maxRuntime: number | null = null
   const languages = new Set<string>()
   const watchProviders = new Set<number>()
 
@@ -354,21 +352,12 @@ export function normalizeDiscoveryFilters(filters?: DiscoveryFilters | null): No
       }
     }
 
-    if (Array.isArray(filters.runtimes)) {
-      for (const r of filters.runtimes) {
-        if (VALID_RUNTIMES.has(r)) runtimes.add(r)
-      }
-    } else if (typeof filters.maxRuntime === 'number' && filters.maxRuntime > 0) {
-      if (filters.maxRuntime <= 100) {
-        runtimes.add('short')
-      } else if (filters.maxRuntime <= 125) {
-        runtimes.add('short')
-        runtimes.add('medium')
-      } else {
-        runtimes.add('short')
-        runtimes.add('medium')
-        runtimes.add('long')
-      }
+    if (typeof filters.maxRuntime === 'number' && Number.isFinite(filters.maxRuntime) && filters.maxRuntime > 0) {
+      maxRuntime = Math.floor(filters.maxRuntime)
+    } else if (Array.isArray(filters.runtimes) && filters.runtimes.length > 0 && !filters.runtimes.includes('epic')) {
+      if (filters.runtimes.includes('long')) maxRuntime = 150
+      else if (filters.runtimes.includes('medium')) maxRuntime = 125
+      else if (filters.runtimes.includes('short')) maxRuntime = 100
     }
 
     if (Array.isArray(filters.languages)) {
@@ -390,7 +379,7 @@ export function normalizeDiscoveryFilters(filters?: DiscoveryFilters | null): No
 
   return {
     eras: [...eras],
-    runtimes: [...runtimes],
+    maxRuntime,
     languages: [...languages],
     watchProviders: [...watchProviders],
   }
@@ -403,19 +392,12 @@ function matchesEra(year: number, era: EraFilter): boolean {
   return year <= 1999
 }
 
-function matchesRuntime(runtime: number, bucket: RuntimeFilter): boolean {
-  if (bucket === 'short') return runtime <= 100
-  if (bucket === 'medium') return runtime >= 101 && runtime <= 125
-  if (bucket === 'long') return runtime >= 126 && runtime <= 150
-  return runtime >= 151
-}
-
 export function hasActiveDiscoveryFilters(filters?: DiscoveryFilters): boolean {
   if (!filters) return false
   const norm = normalizeDiscoveryFilters(filters)
   return (
     norm.eras.length > 0 ||
-    norm.runtimes.length > 0 ||
+    norm.maxRuntime !== null ||
     norm.languages.length > 0 ||
     norm.watchProviders.length > 0
   )
@@ -433,10 +415,10 @@ export function matchesDiscoveryFilters(
   }
 
   if (
-    norm.runtimes.length > 0 &&
+    norm.maxRuntime !== null &&
     typeof item.runtime === 'number' &&
     item.runtime > 0 &&
-    !norm.runtimes.some((bucket) => matchesRuntime(item.runtime as number, bucket))
+    item.runtime > norm.maxRuntime
   ) {
     return false
   }
@@ -496,26 +478,8 @@ export function toApiDiscoverFilters(
     if (maxYear !== undefined && Number.isFinite(maxYear)) out.maxYear = maxYear
   }
 
-  if (norm.runtimes.length > 0) {
-    let minRuntime: number | undefined = Infinity
-    let maxRuntime: number | undefined = -Infinity
-    for (const bucket of norm.runtimes) {
-      if (bucket === 'short') {
-        minRuntime = undefined
-        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 100)
-      } else if (bucket === 'medium') {
-        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 101)
-        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 125)
-      } else if (bucket === 'long') {
-        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 126)
-        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 150)
-      } else if (bucket === 'epic') {
-        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 151)
-        maxRuntime = undefined
-      }
-    }
-    if (minRuntime !== undefined && Number.isFinite(minRuntime)) out.minRuntime = minRuntime
-    if (maxRuntime !== undefined && Number.isFinite(maxRuntime)) out.maxRuntime = maxRuntime
+  if (norm.maxRuntime !== null) {
+    out.maxRuntime = norm.maxRuntime
   }
 
   if (norm.languages.length > 0) {

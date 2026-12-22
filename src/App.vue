@@ -56,7 +56,7 @@ import OnboardingModal from './components/OnboardingModal.vue'
 
 const DEFAULT_FILTERS: DiscoveryFilters = {
   eras: [],
-  runtimes: [],
+  maxRuntime: null,
   languages: [],
   watchProviders: [],
 }

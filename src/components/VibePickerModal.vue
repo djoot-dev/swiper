@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { motion } from 'motion-v'
 import { SlidersHorizontal, X, Sparkles, Check } from 'lucide-vue-next'
-import type { DiscoveryFilters, EraFilter, RuntimeFilter } from '../types'
+import type { DiscoveryFilters, EraFilter } from '../types'
 import { normalizeDiscoveryFilters } from '../lib/recommender'
 
 const AVAILABLE_VIBES = [
@@ -30,11 +30,11 @@ const ERA_OPTIONS: Array<{ id: EraFilter; label: string }> = [
   { id: 'classics', label: 'Classics' },
 ]
 
-const RUNTIME_OPTIONS: Array<{ id: RuntimeFilter; label: string }> = [
-  { id: 'short', label: '≤ 100m' },
-  { id: 'medium', label: '101–125m' },
-  { id: 'long', label: '126–150m' },
-  { id: 'epic', label: '150m+' },
+const RUNTIME_OPTIONS: Array<{ value: number | null; label: string }> = [
+  { value: null, label: 'Any' },
+  { value: 100, label: '≤ 100m' },
+  { value: 125, label: '≤ 125m' },
+  { value: 150, label: '≤ 150m' },
 ]
 
 const LANGUAGE_OPTIONS: Array<{ id: string; label: string }> = [
@@ -69,7 +69,7 @@ const initialFilters = normalizeDiscoveryFilters(props.activeFilters)
 
 const selected = ref<Set<string>>(new Set(props.activeGenres))
 const eras = ref<Set<EraFilter>>(new Set(initialFilters.eras))
-const runtimes = ref<Set<RuntimeFilter>>(new Set(initialFilters.runtimes))
+const maxRuntime = ref<number | null>(initialFilters.maxRuntime)
 const languages = ref<Set<string>>(new Set(initialFilters.languages))
 const watchProviders = ref<Set<number>>(new Set(initialFilters.watchProviders))
 
@@ -77,7 +77,7 @@ const activeCount = computed(
   () =>
     selected.value.size +
     eras.value.size +
-    runtimes.value.size +
+    (maxRuntime.value !== null ? 1 : 0) +
     languages.value.size +
     watchProviders.value.size
 )
@@ -97,10 +97,6 @@ function toggleEra(id: EraFilter) {
   toggleSet(eras, id)
 }
 
-function toggleRuntime(id: RuntimeFilter) {
-  toggleSet(runtimes, id)
-}
-
 function toggleLanguage(id: string) {
   toggleSet(languages, id)
 }
@@ -112,7 +108,7 @@ function toggleProvider(id: number) {
 function clearAll() {
   selected.value = new Set()
   eras.value = new Set()
-  runtimes.value = new Set()
+  maxRuntime.value = null
   languages.value = new Set()
   watchProviders.value = new Set()
 }
@@ -120,7 +116,7 @@ function clearAll() {
 function submit() {
   emit('apply', [...selected.value], {
     eras: [...eras.value],
-    runtimes: [...runtimes.value],
+    maxRuntime: maxRuntime.value,
     languages: [...languages.value],
     watchProviders: [...watchProviders.value],
   })
@@ -216,30 +212,24 @@ function submit() {
           </div>
         </div>
 
-        <!-- Runtime -->
+        <!-- Max Runtime -->
         <div>
-          <div class="mb-2 flex items-center justify-between">
-            <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Runtime
-            </p>
-            <span class="text-[10px] font-medium text-zinc-500">
-              {{ runtimes.size === 0 ? 'Any' : `${runtimes.size} selected` }}
-            </span>
-          </div>
+          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            Max Runtime
+          </p>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="opt in RUNTIME_OPTIONS"
-              :key="opt.id"
+              :key="String(opt.value)"
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
+              class="rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
-                runtimes.has(opt.id)
+                maxRuntime === opt.value
                   ? 'border-white/30 bg-white text-zinc-950'
                   : 'border-white/10 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
               "
-              @click="toggleRuntime(opt.id)"
+              @click="maxRuntime = opt.value"
             >
-              <Check v-if="runtimes.has(opt.id)" class="h-3 w-3 text-zinc-950" />
               {{ opt.label }}
             </button>
           </div>
