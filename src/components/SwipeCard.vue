@@ -99,20 +99,143 @@ let startX = 0
 let startY = 0
 let moved = false
 let activePointerId: number | null = null
+let activeTouchId: number | null = null
+let lastTouchTime = 0
+let swipeCommitted = false
+let commitTimer: number | null = null
 const isExiting = ref(false)
 const exitOffset = ref({ x: 0, y: 0 })
 
-function cleanupWindowListeners() {
+function cleanupPointerListeners() {
   window.removeEventListener('pointermove', onWindowPointerMove)
   window.removeEventListener('pointerup', onWindowPointerUp)
   window.removeEventListener('pointercancel', onWindowPointerCancel)
   activePointerId = null
 }
 
+function cleanupTouchListeners() {
+  window.removeEventListener('touchmove', onWindowTouchMove)
+  window.removeEventListener('touchend', onWindowTouchEnd)
+  window.removeEventListener('touchcancel', onWindowTouchCancel)
+  activeTouchId = null
+}
+
+function cleanupAllListeners() {
+  cleanupPointerListeners()
+  cleanupTouchListeners()
+  if (commitTimer !== null) {
+    window.clearTimeout(commitTimer)
+    commitTimer = null
+  }
+}
+
+function resolveSwipeAction(x: number, y: number): SwipeAction | null {
+  const thresholdX = 95
+  const thresholdY = 95
+  if (Math.abs(x) >= Math.abs(y) && Math.abs(x) > thresholdX) {
+    return x > 0 ? 'like' : 'dislike'
+  }
+  if (Math.abs(y) > Math.abs(x) && Math.abs(y) > thresholdY) {
+    return y < 0 ? 'watchlist' : 'skip'
+  }
+  return null
+}
+
+function commitSwipe(action: SwipeAction) {
+  if (swipeCommitted) return
+  swipeCommitted = true
+  // Defer pointer-events-none and unmount until after WebKit finishes
+  // dispatching the current touchend/pointerup turn, preventing stuck
+  // touch-to-click state that forces a double tap on subsequent UI presses.
+  commitTimer = window.setTimeout(() => {
+    commitTimer = null
+    isExiting.value = true
+    exitOffset.value = {
+      x: action === 'like' ? 420 : action === 'dislike' ? -420 : 0,
+      y: action === 'watchlist' ? -460 : action === 'skip' ? 420 : 0,
+    }
+    emit('swipe', action)
+  }, 0)
+}
+
+function findTouch(list: TouchList, id: number): Touch | null {
+  for (let i = 0; i < list.length; i++) {
+    const t = list.item(i)
+    if (t && t.identifier === id) return t
+  }
+  return null
+}
+
+function onTouchStart(e: TouchEvent) {
+  if (!props.isTop || showDetails.value || isExiting.value || swipeCommitted) return
+  if (e.touches.length !== 1) return
+  const touch = e.touches.item(0)
+  if (!touch) return
+  lastTouchTime = Date.now()
+  cleanupPointerListeners()
+  cleanupTouchListeners()
+  activeTouchId = touch.identifier
+  startX = touch.clientX
+  startY = touch.clientY
+  moved = false
+  isDragging.value = true
+  window.addEventListener('touchmove', onWindowTouchMove, { passive: false })
+  window.addEventListener('touchend', onWindowTouchEnd, { passive: false })
+  window.addEventListener('touchcancel', onWindowTouchCancel)
+}
+
+function onWindowTouchMove(e: TouchEvent) {
+  if (activeTouchId === null || !isDragging.value) return
+  const touch = findTouch(e.touches, activeTouchId)
+  if (!touch) return
+  e.preventDefault()
+  const dx = touch.clientX - startX
+  const dy = touch.clientY - startY
+  if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
+  dragOffset.value = { x: dx, y: dy }
+}
+
+function onWindowTouchCancel(e: TouchEvent) {
+  if (activeTouchId === null) return
+  if (!findTouch(e.changedTouches, activeTouchId)) return
+  lastTouchTime = Date.now()
+  cleanupTouchListeners()
+  isDragging.value = false
+  dragOffset.value = { x: 0, y: 0 }
+}
+
+function onWindowTouchEnd(e: TouchEvent) {
+  if (activeTouchId === null) return
+  if (!findTouch(e.changedTouches, activeTouchId)) return
+  lastTouchTime = Date.now()
+  cleanupTouchListeners()
+  isDragging.value = false
+
+  const { x, y } = dragOffset.value
+  const action = resolveSwipeAction(x, y)
+
+  if (action) {
+    e.preventDefault()
+    commitSwipe(action)
+    return
+  }
+
+  if (moved) {
+    e.preventDefault()
+  } else {
+    e.preventDefault()
+    showDetails.value = true
+  }
+
+  dragOffset.value = { x: 0, y: 0 }
+}
+
 function onPointerDown(e: PointerEvent) {
-  if (!props.isTop || showDetails.value || isExiting.value) return
+  if (e.pointerType === 'touch') return
+  if (Date.now() - lastTouchTime < 500) return
+  if (!props.isTop || showDetails.value || isExiting.value || swipeCommitted) return
   if (e.pointerType === 'mouse' && e.button !== 0) return
-  cleanupWindowListeners()
+  cleanupPointerListeners()
   activePointerId = e.pointerId
   startX = e.clientX
   startY = e.clientY
@@ -133,34 +256,21 @@ function onWindowPointerMove(e: PointerEvent) {
 
 function onWindowPointerCancel(e: PointerEvent) {
   if (e.pointerId !== activePointerId) return
-  cleanupWindowListeners()
+  cleanupPointerListeners()
   isDragging.value = false
   dragOffset.value = { x: 0, y: 0 }
 }
 
 function onWindowPointerUp(e: PointerEvent) {
   if (e.pointerId !== activePointerId) return
-  cleanupWindowListeners()
+  cleanupPointerListeners()
   isDragging.value = false
 
   const { x, y } = dragOffset.value
-  const thresholdX = 95
-  const thresholdY = 95
-
-  let action: SwipeAction | null = null
-  if (Math.abs(x) >= Math.abs(y) && Math.abs(x) > thresholdX) {
-    action = x > 0 ? 'like' : 'dislike'
-  } else if (Math.abs(y) > Math.abs(x) && Math.abs(y) > thresholdY) {
-    action = y < 0 ? 'watchlist' : 'skip'
-  }
+  const action = resolveSwipeAction(x, y)
 
   if (action) {
-    isExiting.value = true
-    exitOffset.value = {
-      x: action === 'like' ? 420 : action === 'dislike' ? -420 : 0,
-      y: action === 'watchlist' ? -460 : action === 'skip' ? 420 : 0,
-    }
-    emit('swipe', action)
+    commitSwipe(action)
     return
   }
 
@@ -172,7 +282,7 @@ function onWindowPointerUp(e: PointerEvent) {
   dragOffset.value = { x: 0, y: 0 }
 }
 
-onUnmounted(cleanupWindowListeners)
+onUnmounted(cleanupAllListeners)
 
 const animateState = computed(() => {
   if (props.isTop) {
@@ -213,6 +323,7 @@ const animateState = computed(() => {
         ? { type: 'tween', duration: 0 }
         : { type: 'spring', stiffness: 320, damping: 28 }
     "
+    @touchstart="onTouchStart"
     @pointerdown="onPointerDown"
   >
     <div
@@ -298,6 +409,7 @@ const animateState = computed(() => {
           type="button"
           class="flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-zinc-200 backdrop-blur-md transition hover:bg-black/70"
           aria-label="Details"
+          @touchstart.stop
           @pointerdown.stop
           @click.stop="showDetails = true"
         >
@@ -367,6 +479,7 @@ const animateState = computed(() => {
       <div
         v-if="showDetails"
         class="absolute inset-0 z-40 flex flex-col justify-between bg-zinc-950/95 p-5 backdrop-blur-lg"
+        @touchstart.stop
         @pointerdown.stop
       >
         <div class="space-y-4 overflow-y-auto no-scrollbar">

@@ -13,6 +13,13 @@
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI",
       Roboto, Helvetica, Arial, sans-serif;
   }
+
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
 }
 
 .pb-safe {
