@@ -282,12 +282,12 @@ function submit() {
               class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
                 watchProviders.has(opt.id)
-                  ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                  ? 'border-white/30 bg-white text-zinc-950'
                   : 'border-white/10 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
               "
               @click="toggleProvider(opt.id)"
             >
-              <Check v-if="watchProviders.has(opt.id)" class="h-3 w-3 text-emerald-300" />
+              <Check v-if="watchProviders.has(opt.id)" class="h-3 w-3 text-zinc-950" />
               {{ opt.label }}
             </button>
           </div>
