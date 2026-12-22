@@ -44,12 +44,15 @@ const props = defineProps<{
   members: ProfileMember[]
   currentUserId: string
   matchEntries: RunoffEntry[]
+  myActions?: Map<string, SwipeAction>
   initialSession?: MovieNightSession | null
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'sessionChanged', session: MovieNightSession | null): void
+  (e: 'updateSwipe', item: MediaItem, action: SwipeAction): void
+  (e: 'removeSwipe', item: MediaItem): void
 }>()
 
 // Setup state
@@ -143,6 +146,20 @@ const votes = ref<MovieNightVote[]>([])
 const onlineUserIds = ref<Set<string>>(new Set([props.currentUserId]))
 const viewingResults = ref(props.initialSession?.status === 'finished')
 const selectedDetail = ref<MediaItem | null>(null)
+const selectedDetailAction = computed<SwipeAction | null>(() => {
+  if (!selectedDetail.value || !props.myActions) return null
+  return props.myActions.get(mediaKey(selectedDetail.value)) ?? null
+})
+
+function onDetailAction(item: MediaItem, action: SwipeAction) {
+  emit('updateSwipe', item, action)
+  selectedDetail.value = null
+}
+
+function onDetailRemove(item: MediaItem) {
+  emit('removeSwipe', item)
+  selectedDetail.value = null
+}
 const spinningWinner = ref(false)
 const highlightedKey = ref<string | null>(null)
 const tieBreakDone = ref(false)
@@ -763,6 +780,29 @@ function triggerTickPulse() {
   }
 }
 
+// Smooth ramp-up → fast cruise → long dramatic ease-out lookup table
+// Velocity profile: v(u) = u^1.2 * (1 - u)^3.0 (peaks at u ≈ 0.285)
+const SPIN_EASE_SAMPLES = 128
+const SPIN_EASE_LUT: number[] = (() => {
+  const raw: number[] = [0]
+  let acc = 0
+  for (let i = 1; i <= SPIN_EASE_SAMPLES; i++) {
+    const u = (i - 0.5) / SPIN_EASE_SAMPLES
+    acc += Math.pow(u, 1.2) * Math.pow(1 - u, 3.0)
+    raw.push(acc)
+  }
+  return raw.map((v) => v / acc)
+})()
+
+function sampleSpinEase(p: number): number {
+  const clamped = Math.max(0, Math.min(1, p))
+  const scaled = clamped * SPIN_EASE_SAMPLES
+  const lo = Math.floor(scaled)
+  const hi = Math.min(SPIN_EASE_SAMPLES, lo + 1)
+  const frac = scaled - lo
+  return SPIN_EASE_LUT[lo] + (SPIN_EASE_LUT[hi] - SPIN_EASE_LUT[lo]) * frac
+}
+
 function runQuickSpin() {
   const pool = buildRunoffDeck(props.matchEntries, { ...setupFilters.value, deckSize: null })
   if (pool.length === 0) {
@@ -821,23 +861,23 @@ function runQuickSpin() {
   // Authentic slight roulette overshoot that clicks back into dead center
   const overshootSign = Math.random() > 0.5 ? 1 : -1
   const overshootX = overshootSign * (14 + Math.random() * 14)
-  const durationMs = 2250
+  const durationMs = 2500
   const startTime = performance.now()
   let lastTickIndex = 0
+  let lastTickAt = 0
 
   const animate = (now: number) => {
     const elapsed = now - startTime
     const t = Math.min(1, elapsed / durationMs)
 
     let currentX: number
-    if (t < 0.88) {
-      // Fast burst through the first ~80% of the reel, then dramatic deceleration
-      const p = t / 0.88
-      const eased = 1 - Math.pow(1 - p, 4.1)
+    if (t < 0.89) {
+      // Smooth ramp-up, blazing mid-spin, and dramatic deceleration
+      const eased = sampleSpinEase(t / 0.89)
       currentX = eased * (targetX + overshootX)
     } else {
       // Crisp magnetic settle back to dead center
-      const p = (t - 0.88) / 0.12
+      const p = (t - 0.89) / 0.11
       const settle = 1 - Math.pow(1 - p, 3)
       currentX = targetX + overshootX * (1 - settle)
     }
@@ -847,8 +887,9 @@ function runQuickSpin() {
     if (idx !== lastTickIndex) {
       lastTickIndex = idx
       spinActiveIndex.value = idx
-      // Keep haptic/pulse crisp without firing faster than human perception during peak burst
-      if (t > 0.18 || idx % 2 === 0) {
+      // Trigger tactile pulse synced to card crossings, throttled during peak burst
+      if (now - lastTickAt >= 42) {
+        lastTickAt = now
         triggerTickPulse()
       }
     }
@@ -1673,7 +1714,11 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
     <MediaDetailModal
       v-if="selectedDetail"
       :item="selectedDetail"
+      :current-action="selectedDetailAction"
+      :show-remove="true"
       @close="selectedDetail = null"
+      @action="onDetailAction"
+      @remove="onDetailRemove"
     />
   </div>
 </template>

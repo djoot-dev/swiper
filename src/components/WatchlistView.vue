@@ -720,9 +720,12 @@ function onDetailRemove(item: MediaItem) {
       :members="members"
       :current-user-id="currentUserId"
       :match-entries="movieNightEntries"
+      :my-actions="myActionByKey"
       :initial-session="movieNightInitial"
       @close="showMovieNight = false"
       @session-changed="onMovieNightSessionChanged"
+      @update-swipe="(item, action) => emit('updateSwipe', item, action)"
+      @remove-swipe="onDetailRemove"
     />
   </div>
 </template>
