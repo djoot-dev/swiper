@@ -27,6 +27,7 @@ import {
   getTopAffinityGenres,
   getTopSeedSwipes,
   hasActiveDiscoveryFilters,
+  normalizeDiscoveryFilters,
   normalizeWeights,
   rebuildWeightsFromSwipes,
 } from './lib/recommender'
@@ -54,9 +55,9 @@ import SearchModal from './components/SearchModal.vue'
 import OnboardingModal from './components/OnboardingModal.vue'
 
 const DEFAULT_FILTERS: DiscoveryFilters = {
-  era: 'any',
-  maxRuntime: null,
-  language: 'any',
+  eras: [],
+  runtimes: [],
+  languages: [],
   watchProviders: [],
 }
 
@@ -465,7 +466,7 @@ async function enrichForYouTop(maxItems = 12, expectedSeq = forYouSeq) {
 
 async function applyVibeBoost(selected: string[], nextFilters: DiscoveryFilters) {
   boostedGenres.value = selected
-  discoveryFilters.value = { ...DEFAULT_FILTERS, ...nextFilters }
+  discoveryFilters.value = normalizeDiscoveryFilters(nextFilters)
   showVibePicker.value = false
 
   const profile = activeProfile.value
@@ -876,7 +877,7 @@ async function loadProfileData(profileId: string, seq: number): Promise<boolean>
   try {
     const savedFilters = localStorage.getItem(`swiper:filters:${profileId}`)
     discoveryFilters.value = savedFilters
-      ? { ...DEFAULT_FILTERS, ...JSON.parse(savedFilters) }
+      ? normalizeDiscoveryFilters(JSON.parse(savedFilters) as DiscoveryFilters)
       : { ...DEFAULT_FILTERS }
   } catch {
     discoveryFilters.value = { ...DEFAULT_FILTERS }

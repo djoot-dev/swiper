@@ -456,6 +456,84 @@ export function matchesDiscoveryFilters(
   return true
 }
 
+export interface ApiDiscoverFilters {
+  minYear?: number
+  maxYear?: number
+  minRuntime?: number
+  maxRuntime?: number
+  languages?: string[]
+  watchProviders?: number[]
+  watchRegion?: string
+}
+
+export function toApiDiscoverFilters(
+  filters?: DiscoveryFilters,
+  watchRegion = 'US'
+): ApiDiscoverFilters | undefined {
+  if (!filters) return undefined
+  const norm = normalizeDiscoveryFilters(filters)
+  const out: ApiDiscoverFilters = {}
+
+  if (norm.eras.length > 0) {
+    let minYear: number | undefined = Infinity
+    let maxYear: number | undefined = -Infinity
+    for (const era of norm.eras) {
+      if (era === '2020s') {
+        if (minYear !== undefined) minYear = Math.min(minYear, 2020)
+        maxYear = undefined
+      } else if (era === '2010s') {
+        if (minYear !== undefined) minYear = Math.min(minYear, 2010)
+        if (maxYear !== undefined) maxYear = Math.max(maxYear, 2019)
+      } else if (era === '2000s') {
+        if (minYear !== undefined) minYear = Math.min(minYear, 2000)
+        if (maxYear !== undefined) maxYear = Math.max(maxYear, 2009)
+      } else if (era === 'classics') {
+        minYear = undefined
+        if (maxYear !== undefined) maxYear = Math.max(maxYear, 1999)
+      }
+    }
+    if (minYear !== undefined && Number.isFinite(minYear)) out.minYear = minYear
+    if (maxYear !== undefined && Number.isFinite(maxYear)) out.maxYear = maxYear
+  }
+
+  if (norm.runtimes.length > 0) {
+    let minRuntime: number | undefined = Infinity
+    let maxRuntime: number | undefined = -Infinity
+    for (const bucket of norm.runtimes) {
+      if (bucket === 'short') {
+        minRuntime = undefined
+        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 100)
+      } else if (bucket === 'medium') {
+        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 101)
+        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 125)
+      } else if (bucket === 'long') {
+        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 126)
+        if (maxRuntime !== undefined) maxRuntime = Math.max(maxRuntime, 150)
+      } else if (bucket === 'epic') {
+        if (minRuntime !== undefined) minRuntime = Math.min(minRuntime, 151)
+        maxRuntime = undefined
+      }
+    }
+    if (minRuntime !== undefined && Number.isFinite(minRuntime)) out.minRuntime = minRuntime
+    if (maxRuntime !== undefined && Number.isFinite(maxRuntime)) out.maxRuntime = maxRuntime
+  }
+
+  if (norm.languages.length > 0) {
+    const hasEn = norm.languages.includes('en')
+    const hasNonEn = norm.languages.includes('non-en')
+    if (!(hasEn && hasNonEn)) {
+      out.languages = norm.languages
+    }
+  }
+
+  if (norm.watchProviders.length > 0) {
+    out.watchProviders = norm.watchProviders
+    out.watchRegion = watchRegion
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 export function getTopAffinityGenres(
   swipes: SwipeRecord[],
   limit = 3

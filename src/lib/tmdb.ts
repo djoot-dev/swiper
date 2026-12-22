@@ -7,20 +7,17 @@ import type {
 } from '../types'
 import { supabase } from './supabase'
 import { MOCK_CATALOG } from './mockCatalog'
+import {
+  toApiDiscoverFilters as buildApiDiscoverFilters,
+  type ApiDiscoverFilters,
+} from './recommender'
+
+export type { ApiDiscoverFilters }
 
 export interface CatalogResponse {
   mode: 'tmdb' | 'mock'
   page: number
   items: MediaItem[]
-}
-
-export interface ApiDiscoverFilters {
-  minYear?: number
-  maxYear?: number
-  maxRuntime?: number
-  language?: string
-  watchProviders?: number[]
-  watchRegion?: string
 }
 
 export interface CatalogRequestOptions {
@@ -79,29 +76,7 @@ export function detectUserRegion(): string {
 }
 
 export function toApiDiscoverFilters(filters?: DiscoveryFilters): ApiDiscoverFilters | undefined {
-  if (!filters) return undefined
-  const out: ApiDiscoverFilters = {}
-  if (filters.era === '2020s') {
-    out.minYear = 2020
-  } else if (filters.era === '2010s+') {
-    out.minYear = 2010
-  } else if (filters.era === '2000s') {
-    out.minYear = 2000
-    out.maxYear = 2009
-  } else if (filters.era === 'classics') {
-    out.maxYear = 1999
-  }
-  if (typeof filters.maxRuntime === 'number' && filters.maxRuntime > 0) {
-    out.maxRuntime = filters.maxRuntime
-  }
-  if (filters.language && filters.language !== 'any') {
-    out.language = filters.language
-  }
-  if (filters.watchProviders && filters.watchProviders.length > 0) {
-    out.watchProviders = filters.watchProviders
-    out.watchRegion = detectUserRegion()
-  }
-  return Object.keys(out).length > 0 ? out : undefined
+  return buildApiDiscoverFilters(filters, detectUserRegion())
 }
 
 export async function fetchMediaCatalog(

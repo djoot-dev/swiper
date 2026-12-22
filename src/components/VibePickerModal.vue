@@ -2,7 +2,8 @@
 import { computed, ref } from 'vue'
 import { motion } from 'motion-v'
 import { SlidersHorizontal, X, Sparkles, Check } from 'lucide-vue-next'
-import type { DiscoveryFilters } from '../types'
+import type { DiscoveryFilters, EraFilter, RuntimeFilter } from '../types'
+import { normalizeDiscoveryFilters } from '../lib/recommender'
 
 const AVAILABLE_VIBES = [
   'Rom-Com',
@@ -22,23 +23,21 @@ const AVAILABLE_VIBES = [
   'Music',
 ]
 
-const ERA_OPTIONS: Array<{ id: NonNullable<DiscoveryFilters['era']>; label: string }> = [
-  { id: 'any', label: 'Any' },
+const ERA_OPTIONS: Array<{ id: EraFilter; label: string }> = [
   { id: '2020s', label: '2020s' },
-  { id: '2010s+', label: '2010s+' },
+  { id: '2010s', label: '2010s' },
   { id: '2000s', label: '2000s' },
   { id: 'classics', label: 'Classics' },
 ]
 
-const RUNTIME_OPTIONS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: 'Any' },
-  { value: 100, label: '≤ 100m' },
-  { value: 125, label: '≤ 125m' },
-  { value: 150, label: '≤ 150m' },
+const RUNTIME_OPTIONS: Array<{ id: RuntimeFilter; label: string }> = [
+  { id: 'short', label: '≤ 100m' },
+  { id: 'medium', label: '101–125m' },
+  { id: 'long', label: '126–150m' },
+  { id: 'epic', label: '150m+' },
 ]
 
 const LANGUAGE_OPTIONS: Array<{ id: string; label: string }> = [
-  { id: 'any', label: 'Any' },
   { id: 'en', label: 'English' },
   { id: 'non-en', label: 'Non-English' },
   { id: 'ko', label: 'Korean' },
@@ -66,48 +65,63 @@ const emit = defineEmits<{
   (e: 'apply', selected: string[], filters: DiscoveryFilters): void
 }>()
 
-const selected = ref<Set<string>>(new Set(props.activeGenres))
-const era = ref<NonNullable<DiscoveryFilters['era']>>(props.activeFilters.era ?? 'any')
-const maxRuntime = ref<number | null>(props.activeFilters.maxRuntime ?? null)
-const language = ref<string>(props.activeFilters.language ?? 'any')
-const watchProviders = ref<Set<number>>(new Set(props.activeFilters.watchProviders ?? []))
+const initialFilters = normalizeDiscoveryFilters(props.activeFilters)
 
-const activeCount = computed(() => {
-  let count = selected.value.size
-  if (era.value !== 'any') count += 1
-  if (maxRuntime.value !== null) count += 1
-  if (language.value !== 'any') count += 1
-  count += watchProviders.value.size
-  return count
-})
+const selected = ref<Set<string>>(new Set(props.activeGenres))
+const eras = ref<Set<EraFilter>>(new Set(initialFilters.eras))
+const runtimes = ref<Set<RuntimeFilter>>(new Set(initialFilters.runtimes))
+const languages = ref<Set<string>>(new Set(initialFilters.languages))
+const watchProviders = ref<Set<number>>(new Set(initialFilters.watchProviders))
+
+const activeCount = computed(
+  () =>
+    selected.value.size +
+    eras.value.size +
+    runtimes.value.size +
+    languages.value.size +
+    watchProviders.value.size
+)
+
+function toggleSet<T>(target: { value: Set<T> }, item: T) {
+  const next = new Set(target.value)
+  if (next.has(item)) next.delete(item)
+  else next.add(item)
+  target.value = next
+}
 
 function toggle(vibe: string) {
-  const next = new Set(selected.value)
-  if (next.has(vibe)) next.delete(vibe)
-  else next.add(vibe)
-  selected.value = next
+  toggleSet(selected, vibe)
+}
+
+function toggleEra(id: EraFilter) {
+  toggleSet(eras, id)
+}
+
+function toggleRuntime(id: RuntimeFilter) {
+  toggleSet(runtimes, id)
+}
+
+function toggleLanguage(id: string) {
+  toggleSet(languages, id)
 }
 
 function toggleProvider(id: number) {
-  const next = new Set(watchProviders.value)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  watchProviders.value = next
+  toggleSet(watchProviders, id)
 }
 
 function clearAll() {
   selected.value = new Set()
-  era.value = 'any'
-  maxRuntime.value = null
-  language.value = 'any'
+  eras.value = new Set()
+  runtimes.value = new Set()
+  languages.value = new Set()
   watchProviders.value = new Set()
 }
 
 function submit() {
   emit('apply', [...selected.value], {
-    era: era.value,
-    maxRuntime: maxRuntime.value,
-    language: language.value,
+    eras: [...eras.value],
+    runtimes: [...runtimes.value],
+    languages: [...languages.value],
     watchProviders: [...watchProviders.value],
   })
 }
@@ -175,45 +189,57 @@ function submit() {
 
         <!-- Era -->
         <div>
-          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Era
-          </p>
+          <div class="mb-2 flex items-center justify-between">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Era
+            </p>
+            <span class="text-[10px] font-medium text-zinc-500">
+              {{ eras.size === 0 ? 'Any' : `${eras.size} selected` }}
+            </span>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="opt in ERA_OPTIONS"
               :key="opt.id"
               type="button"
-              class="rounded-full border px-3 py-1 text-xs font-semibold transition"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
-                era === opt.id
+                eras.has(opt.id)
                   ? 'border-white/30 bg-white text-zinc-950'
                   : 'border-white/10 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
               "
-              @click="era = opt.id"
+              @click="toggleEra(opt.id)"
             >
+              <Check v-if="eras.has(opt.id)" class="h-3 w-3 text-zinc-950" />
               {{ opt.label }}
             </button>
           </div>
         </div>
 
-        <!-- Max Runtime -->
+        <!-- Runtime -->
         <div>
-          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Max Runtime
-          </p>
+          <div class="mb-2 flex items-center justify-between">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Runtime
+            </p>
+            <span class="text-[10px] font-medium text-zinc-500">
+              {{ runtimes.size === 0 ? 'Any' : `${runtimes.size} selected` }}
+            </span>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="opt in RUNTIME_OPTIONS"
-              :key="String(opt.value)"
+              :key="opt.id"
               type="button"
-              class="rounded-full border px-3 py-1 text-xs font-semibold transition"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
-                maxRuntime === opt.value
+                runtimes.has(opt.id)
                   ? 'border-white/30 bg-white text-zinc-950'
                   : 'border-white/10 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
               "
-              @click="maxRuntime = opt.value"
+              @click="toggleRuntime(opt.id)"
             >
+              <Check v-if="runtimes.has(opt.id)" class="h-3 w-3 text-zinc-950" />
               {{ opt.label }}
             </button>
           </div>
@@ -221,22 +247,28 @@ function submit() {
 
         <!-- Language -->
         <div>
-          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Original Language
-          </p>
+          <div class="mb-2 flex items-center justify-between">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Original Language
+            </p>
+            <span class="text-[10px] font-medium text-zinc-500">
+              {{ languages.size === 0 ? 'Any' : `${languages.size} selected` }}
+            </span>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="opt in LANGUAGE_OPTIONS"
               :key="opt.id"
               type="button"
-              class="rounded-full border px-3 py-1 text-xs font-semibold transition"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
-                language === opt.id
+                languages.has(opt.id)
                   ? 'border-white/30 bg-white text-zinc-950'
                   : 'border-white/10 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800'
               "
-              @click="language = opt.id"
+              @click="toggleLanguage(opt.id)"
             >
+              <Check v-if="languages.has(opt.id)" class="h-3 w-3 text-zinc-950" />
               {{ opt.label }}
             </button>
           </div>
@@ -244,15 +276,20 @@ function submit() {
 
         <!-- Streaming Services -->
         <div>
-          <p class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-            Streaming On
-          </p>
+          <div class="mb-2 flex items-center justify-between">
+            <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Streaming On
+            </p>
+            <span class="text-[10px] font-medium text-zinc-500">
+              {{ watchProviders.size === 0 ? 'Any' : `${watchProviders.size} selected` }}
+            </span>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="opt in PROVIDER_OPTIONS"
               :key="opt.id"
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition"
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition active:scale-95"
               :class="
                 watchProviders.has(opt.id)
                   ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'

@@ -9,7 +9,9 @@ import {
   getTopSeedSwipes,
   hasActiveDiscoveryFilters,
   matchesDiscoveryFilters,
+  normalizeDiscoveryFilters,
   rebuildWeightsFromSwipes,
+  toApiDiscoverFilters,
 } from './recommender'
 import type { MediaItem, SwipeAction, SwipeRecord } from '../types'
 
@@ -160,7 +162,7 @@ describe('getTopSeedSwipes', () => {
 })
 
 describe('discovery filters', () => {
-  test('matchesDiscoveryFilters respects era, runtime, and language', () => {
+  test('matchesDiscoveryFilters supports multi-select eras, runtimes, and languages', () => {
     const recentShortEn = makeItem({
       tmdb_id: 1,
       title: 'Quick Hit',
@@ -168,21 +170,64 @@ describe('discovery filters', () => {
       runtime: 95,
       original_language: 'en',
     })
-    const classicLongKo = makeItem({
+    const mid2010sJa = makeItem({
       tmdb_id: 2,
+      title: 'Modern Classic',
+      release_year: 2015,
+      runtime: 118,
+      original_language: 'ja',
+    })
+    const classicLongKo = makeItem({
+      tmdb_id: 3,
       title: 'Old Epic',
       release_year: 1995,
       runtime: 160,
       original_language: 'ko',
     })
 
+    // Multi-select eras
+    expect(matchesDiscoveryFilters(recentShortEn, { eras: ['2020s', 'classics'] })).toBe(true)
+    expect(matchesDiscoveryFilters(classicLongKo, { eras: ['2020s', 'classics'] })).toBe(true)
+    expect(matchesDiscoveryFilters(mid2010sJa, { eras: ['2020s', 'classics'] })).toBe(false)
+
+    // Multi-select runtimes
+    expect(matchesDiscoveryFilters(recentShortEn, { runtimes: ['short', 'epic'] })).toBe(true)
+    expect(matchesDiscoveryFilters(classicLongKo, { runtimes: ['short', 'epic'] })).toBe(true)
+    expect(matchesDiscoveryFilters(mid2010sJa, { runtimes: ['short', 'epic'] })).toBe(false)
+
+    // Multi-select languages
+    expect(matchesDiscoveryFilters(mid2010sJa, { languages: ['ja', 'ko'] })).toBe(true)
+    expect(matchesDiscoveryFilters(classicLongKo, { languages: ['ja', 'ko'] })).toBe(true)
+    expect(matchesDiscoveryFilters(recentShortEn, { languages: ['ja', 'ko'] })).toBe(false)
+    expect(matchesDiscoveryFilters(mid2010sJa, { languages: ['non-en'] })).toBe(true)
+    expect(matchesDiscoveryFilters(recentShortEn, { languages: ['non-en'] })).toBe(false)
+
+    // Legacy single-select migration
+    expect(normalizeDiscoveryFilters({ era: '2010s+', maxRuntime: 125, language: 'ko' })).toEqual({
+      eras: ['2020s', '2010s'],
+      runtimes: ['short', 'medium'],
+      languages: ['ko'],
+      watchProviders: [],
+    })
     expect(matchesDiscoveryFilters(recentShortEn, { era: '2020s', maxRuntime: 100, language: 'en' })).toBe(true)
     expect(matchesDiscoveryFilters(classicLongKo, { era: '2020s' })).toBe(false)
-    expect(matchesDiscoveryFilters(classicLongKo, { era: 'classics', language: 'non-en' })).toBe(true)
-    expect(matchesDiscoveryFilters(recentShortEn, { language: 'non-en' })).toBe(false)
-    expect(matchesDiscoveryFilters(classicLongKo, { maxRuntime: 120 })).toBe(false)
+
+    // Active check
+    expect(hasActiveDiscoveryFilters({ eras: [], runtimes: [], languages: [], watchProviders: [] })).toBe(false)
     expect(hasActiveDiscoveryFilters({ era: 'any', maxRuntime: null, language: 'any', watchProviders: [] })).toBe(false)
-    expect(hasActiveDiscoveryFilters({ era: '2020s' })).toBe(true)
+    expect(hasActiveDiscoveryFilters({ eras: ['2020s'] })).toBe(true)
+    expect(hasActiveDiscoveryFilters({ runtimes: ['medium'] })).toBe(true)
+    expect(hasActiveDiscoveryFilters({ languages: ['fr'] })).toBe(true)
+
+    // API envelope conversion
+    expect(toApiDiscoverFilters({ eras: ['2000s', '2010s'], runtimes: ['medium', 'long'], languages: ['ko', 'ja'] })).toEqual({
+      minYear: 2000,
+      maxYear: 2019,
+      minRuntime: 101,
+      maxRuntime: 150,
+      languages: ['ko', 'ja'],
+    })
+    expect(toApiDiscoverFilters({ eras: ['classics', '2020s'], runtimes: ['short', 'epic'], languages: ['en', 'non-en'] })).toBeUndefined()
   })
 })
 

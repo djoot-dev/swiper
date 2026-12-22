@@ -79,11 +79,20 @@ export interface TasteWeights {
   updated_at?: string
 }
 
+export type EraFilter = '2020s' | '2010s' | '2000s' | 'classics'
+export type RuntimeFilter = 'short' | 'medium' | 'long' | 'epic'
+
 export interface DiscoveryFilters {
-  era?: 'any' | '2020s' | '2010s+' | '2000s' | 'classics'
-  maxRuntime?: number | null
-  language?: string
+  eras?: EraFilter[]
+  runtimes?: RuntimeFilter[]
+  languages?: string[]
   watchProviders?: number[]
+  /** @deprecated Legacy single-select fields migrated automatically via normalizeDiscoveryFilters */
+  era?: 'any' | '2020s' | '2010s+' | '2000s' | 'classics'
+  /** @deprecated */
+  maxRuntime?: number | null
+  /** @deprecated */
+  language?: string
 }
 
 export interface WatchProvider {

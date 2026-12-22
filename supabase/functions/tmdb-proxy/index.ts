@@ -827,11 +827,15 @@ async function fetchConsensusSemanticRows(
   return blended.sort((a, b) => b.semantic_score - a.semantic_score).slice(0, limit)
 }
 
+const NON_EN_LANGUAGES = "ko|ja|fr|es|de|it|zh|pt|sv|da|hi|no|pl|ru|th|tr|nl|fa";
+
 interface DiscoverFilters {
   minYear?: number;
   maxYear?: number;
+  minRuntime?: number;
   maxRuntime?: number;
   language?: string;
+  languages?: string[];
   watchProviders?: number[];
   watchRegion?: string;
 }
@@ -875,11 +879,27 @@ function parseDiscoverFilters(raw: unknown): DiscoverFilters {
   if (typeof obj.maxYear === "number" && Number.isFinite(obj.maxYear) && obj.maxYear >= 1900) {
     out.maxYear = Math.floor(obj.maxYear);
   }
+  if (typeof obj.minRuntime === "number" && Number.isFinite(obj.minRuntime) && obj.minRuntime >= 1) {
+    out.minRuntime = Math.floor(obj.minRuntime);
+  }
   if (typeof obj.maxRuntime === "number" && Number.isFinite(obj.maxRuntime) && obj.maxRuntime >= 30) {
     out.maxRuntime = Math.floor(obj.maxRuntime);
   }
-  if (typeof obj.language === "string" && obj.language.trim()) {
-    out.language = obj.language.trim().toLowerCase();
+  if (Array.isArray(obj.languages)) {
+    const langs = [
+      ...new Set(
+        obj.languages
+          .map((x) => String(x ?? "").trim().toLowerCase())
+          .filter((l) => l === "non-en" || /^[a-z]{2}$/.test(l))
+      ),
+    ];
+    if (langs.length > 0) out.languages = langs.slice(0, 12);
+  } else if (typeof obj.language === "string" && obj.language.trim()) {
+    const lang = obj.language.trim().toLowerCase();
+    if (lang === "non-en" || /^[a-z]{2}$/.test(lang)) {
+      out.language = lang;
+      out.languages = [lang];
+    }
   }
   if (Array.isArray(obj.watchProviders)) {
     const ids = [...new Set(obj.watchProviders.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))];
@@ -900,11 +920,22 @@ function applyDiscoverFilters(
   const datePrefix = mediaType === "movie" ? "primary_release_date" : "first_air_date";
   if (filters.minYear) params[`${datePrefix}.gte`] = `${filters.minYear}-01-01`;
   if (filters.maxYear) params[`${datePrefix}.lte`] = `${filters.maxYear}-12-31`;
+  if (filters.minRuntime) params["with_runtime.gte"] = String(filters.minRuntime);
   if (filters.maxRuntime) params["with_runtime.lte"] = String(filters.maxRuntime);
-  if (filters.language === "non-en") {
-    params.with_original_language = "ko|ja|fr|es|de|it|zh|pt|sv|da|hi|no|pl|ru|th|tr|nl|fa";
-  } else if (filters.language && /^[a-z]{2}$/.test(filters.language)) {
-    params.with_original_language = filters.language;
+  const langs = filters.languages && filters.languages.length > 0
+    ? filters.languages
+    : filters.language
+      ? [filters.language]
+      : [];
+  if (langs.length > 0) {
+    const hasEn = langs.includes("en");
+    const hasNonEn = langs.includes("non-en");
+    if (hasNonEn && !hasEn) {
+      params.with_original_language = NON_EN_LANGUAGES;
+    } else if (!hasNonEn) {
+      const codes = [...new Set(langs.filter((l) => /^[a-z]{2}$/.test(l)))];
+      if (codes.length > 0) params.with_original_language = codes.join("|");
+    }
   }
   if (filters.watchProviders && filters.watchProviders.length > 0) {
     params.with_watch_providers = filters.watchProviders.join("|");
@@ -1232,7 +1263,7 @@ async function fetchPool(
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
   const hasStrictFilters = Boolean(
-    filters?.minYear || filters?.maxYear || filters?.maxRuntime || filters?.language || filters?.watchProviders?.length
+    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || filters?.watchProviders?.length
   );
 
   const basePopularParams: Record<string, string> = {
@@ -1426,7 +1457,7 @@ async function fetchForYouPool(
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
   const hasStrictFilters = Boolean(
-    filters?.minYear || filters?.maxYear || filters?.maxRuntime || filters?.language || filters?.watchProviders?.length
+    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || filters?.watchProviders?.length
   );
 
   const limitedSeeds = seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 10);
