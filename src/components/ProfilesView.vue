@@ -324,7 +324,7 @@ async function copyCode(code: string) {
         >
           <div class="flex items-center justify-between text-xs">
             <span class="font-medium text-zinc-200">{{ g.label }}</span>
-            <span class="text-zinc-500">+{{ g.score.toFixed(1) }}</span>
+            <span class="tabular-nums text-zinc-500">+{{ g.score.toFixed(2) }}</span>
           </div>
           <div class="h-1.5 overflow-hidden rounded-full bg-zinc-800">
             <div
