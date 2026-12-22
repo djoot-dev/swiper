@@ -80,7 +80,7 @@ function cleanupMovieNightChannel() {
 async function syncMovieNightSession() {
   cleanupMovieNightChannel()
   const profile = props.activeProfile
-  if (!profile || profile.type !== 'shared') {
+  if (!profile) {
     activeMovieNight.value = null
     return
   }
@@ -271,6 +271,24 @@ const currentList = computed(() => {
     .sort((a, b) => compareMedia(a.media_snapshot, b.media_snapshot, a.updated_at, b.updated_at))
 })
 
+const personalPoolEntries = computed(() => [
+  ...watchlist.value.map((s) => ({ media: s.media_snapshot, kind: 'both_watchlist' as const })),
+  ...liked.value.map((s) => ({ media: s.media_snapshot, kind: 'both_loved' as const })),
+])
+
+const movieNightEntries = computed(() =>
+  props.activeProfile?.type === 'shared' ? matches.value : personalPoolEntries.value
+)
+
+const showMovieNightButton = computed(() => {
+  if (!props.activeProfile) return false
+  if (activeMovieNight.value) return true
+  if (props.activeProfile.type === 'shared') {
+    return subTab.value === 'matches' && matches.value.length >= 1
+  }
+  return movieNightEntries.value.length >= 1
+})
+
 function kindBadge(kind: MatchKind): { label: string; cls: string } {
   if (kind === 'both_watchlist') {
     return {
@@ -409,9 +427,9 @@ function onDetailRemove(item: MediaItem) {
       </select>
     </div>
 
-    <!-- Single Movie Night entry point (Matches tab in shared space) -->
+    <!-- Single Movie Night entry point (Matches in shared, Watchlist/Liked in personal) -->
     <div
-      v-if="subTab === 'matches' && activeProfile?.type === 'shared' && (matches.length >= 1 || activeMovieNight)"
+      v-if="showMovieNightButton"
       class="mb-2.5"
     >
       <button
@@ -697,11 +715,11 @@ function onDetailRemove(item: MediaItem) {
 
     <!-- Live Movie Night Modal -->
     <MovieNightModal
-      v-if="showMovieNight && activeProfile?.type === 'shared'"
+      v-if="showMovieNight && activeProfile"
       :profile="activeProfile"
       :members="members"
       :current-user-id="currentUserId"
-      :match-entries="matches"
+      :match-entries="movieNightEntries"
       :initial-session="movieNightInitial"
       @close="showMovieNight = false"
       @session-changed="onMovieNightSessionChanged"

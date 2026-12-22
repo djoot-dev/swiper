@@ -168,6 +168,7 @@ const topTies = computed(() => getTopTieCandidates(rankedResults.value))
 const canUndoLastVote = computed(() => myVotedCount.value > 0 && session.value?.status === 'active')
 
 const isHost = computed(() => session.value?.created_by === props.currentUserId)
+const isPersonal = computed(() => props.profile.type === 'personal')
 
 const phase = computed<'setup' | 'spin' | 'lobby' | 'runoff' | 'results'>(() => {
   if (!session.value) {
@@ -310,13 +311,14 @@ async function createSession() {
 
   creating.value = true
   errorMsg.value = ''
+  const initialStatus = isPersonal.value ? 'active' : 'lobby'
   const { data, error } = await supabase
     .from('movie_night_sessions')
     .insert({
       profile_id: props.profile.id,
       created_by: props.currentUserId,
       mode: 'runoff',
-      status: 'lobby',
+      status: initialStatus,
       filters: setupFilters.value,
       deck: builtDeck,
     })
@@ -568,10 +570,10 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         >
           <span class="inline-flex items-center gap-1.5 text-xs font-bold" :class="setupMode === 'runoff' ? 'text-amber-300' : 'text-zinc-200'">
             <Clapperboard class="h-3.5 w-3.5" />
-            Live Runoff
+            {{ isPersonal ? 'Shortlist Runoff' : 'Live Runoff' }}
           </span>
           <span class="mt-1 text-[10px] leading-snug text-zinc-400">
-            Vote on a shortlist together
+            {{ isPersonal ? 'Narrow down your list' : 'Vote on a shortlist together' }}
           </span>
         </button>
 
@@ -590,7 +592,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             Quick Spin
           </span>
           <span class="mt-1 text-[10px] leading-snug text-zinc-400">
-            Randomly pick one match now
+            {{ isPersonal ? 'Randomly pick a title now' : 'Randomly pick one match now' }}
           </span>
         </button>
       </div>
@@ -598,8 +600,12 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
       <p class="text-xs leading-relaxed text-zinc-400">
         {{
           setupMode === 'runoff'
-            ? "Swipe a shared shortlist of your mutual matches to pick tonight's watch. Votes stay isolated to this session and won't change your personal swipes."
-            : 'Let roulette pick a random match from the filters below.'
+            ? isPersonal
+              ? "Swipe a shuffled shortlist from your watchlist to decide what to watch tonight. Votes stay isolated and won't change your saved library."
+              : "Swipe a shared shortlist of your mutual matches to pick tonight's watch. Votes stay isolated to this session and won't change your personal swipes."
+            : isPersonal
+              ? 'Let roulette pick a random title from your library using the filters below.'
+              : 'Let roulette pick a random match from the filters below.'
         }}
       </p>
 
@@ -607,7 +613,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <!-- Pool -->
         <div>
           <label class="mb-2 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            Match Pool
+            {{ isPersonal ? 'Source List' : 'Match Pool' }}
           </label>
           <div class="grid grid-cols-2 gap-2">
             <button
@@ -620,7 +626,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
               "
               @click="setupFilters.pool = 'watch_together'"
             >
-              Watch together
+              {{ isPersonal ? 'Watchlist' : 'Watch together' }}
             </button>
             <button
               type="button"
@@ -632,7 +638,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
               "
               @click="setupFilters.pool = 'all'"
             >
-              All matches
+              {{ isPersonal ? 'Watchlist + Liked' : 'All matches' }}
             </button>
           </div>
         </div>
@@ -744,7 +750,15 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           class="w-full rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 py-3.5 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-200 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
           @click="createSession"
         >
-          {{ creating ? 'Creating lobby…' : setupEffectiveCount < 2 ? 'Need at least 2 matches' : 'Start Lobby' }}
+          {{
+            creating
+              ? 'Starting…'
+              : setupEffectiveCount < 2
+                ? 'Need at least 2 titles'
+                : isPersonal
+                  ? 'Start Runoff'
+                  : 'Start Lobby'
+          }}
         </button>
 
         <button
@@ -902,7 +916,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
 
       <!-- Optional early finish pill when unanimous match exists -->
       <button
-        v-if="unanimousMatches.length > 0"
+        v-if="!isPersonal && unanimousMatches.length > 0"
         type="button"
         class="mb-2 flex w-full items-center justify-between rounded-2xl border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2 text-left transition hover:bg-emerald-500/20"
         @click="viewingResults = true"
