@@ -1,17 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { RealtimeChannel } from '@supabase/supabase-js'
-import { motion } from 'motion-v'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   Check,
   Clapperboard,
-  Clock,
-  Info,
   Minus,
   RotateCcw,
   Shuffle,
   Sparkles,
-  Star,
   Trophy,
   Users,
   X,
@@ -25,6 +22,8 @@ import type {
   MovieNightVoteValue,
   Profile,
   ProfileMember,
+  ScoredMediaItem,
+  SwipeAction,
 } from '../types'
 import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
@@ -38,6 +37,7 @@ import {
   type RunoffEntry,
 } from '../lib/movieNight'
 import MediaDetailModal from './MediaDetailModal.vue'
+import SwipeCard from './SwipeCard.vue'
 
 const props = defineProps<{
   profile: Profile
@@ -200,6 +200,25 @@ const currentCard = computed<MediaItem | null>(() => {
   if (nextUnvotedIndex.value === -1) return null
   return deck.value[nextUnvotedIndex.value] ?? null
 })
+
+const visibleRunoffCards = computed<ScoredMediaItem[]>(() => {
+  const remaining = deck.value.filter((item) => !myVotesByKey.value.has(mediaKey(item)))
+  return remaining.slice(0, 3).map((item) => ({
+    ...item,
+    score: 0,
+    reason: isPersonal.value ? 'From your list' : 'Mutual match',
+  }))
+})
+
+function onRunoffSwipe(item: ScoredMediaItem, action: SwipeAction) {
+  const vote: MovieNightVoteValue =
+    action === 'like' || action === 'watchlist'
+      ? 'yes'
+      : action === 'skip'
+        ? 'maybe'
+        : 'no'
+  void castVote(vote, item)
+}
 
 const participantIds = computed<string[]>(() => {
   const ids = new Set<string>()
@@ -576,9 +595,9 @@ async function cancelSession() {
   emit('close')
 }
 
-async function castVote(vote: MovieNightVoteValue) {
-  if (!session.value || !currentCard.value) return
-  const item = currentCard.value
+async function castVote(vote: MovieNightVoteValue, targetItem?: MediaItem) {
+  const item = targetItem ?? currentCard.value
+  if (!session.value || !item) return
   const optimistic: MovieNightVote = {
     session_id: session.value.id,
     user_id: props.currentUserId,
@@ -1416,66 +1435,22 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <span class="text-[11px] font-bold text-emerald-300">Finish now →</span>
       </button>
 
-      <!-- Card area -->
-      <div class="relative flex flex-1 items-center justify-center py-2">
-        <motion.div
-          v-if="currentCard"
-          :key="mediaKey(currentCard)"
-          :initial="{ scale: 0.94, opacity: 0, y: 12 }"
-          :animate="{ scale: 1, opacity: 1, y: 0 }"
-          :transition="{ type: 'spring', stiffness: 320, damping: 26 }"
-          class="relative flex h-full max-h-[480px] w-full flex-col overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl"
-        >
-          <img
-            v-if="posterUrl(currentCard.poster_path)"
-            :src="posterUrl(currentCard.poster_path)!"
-            :alt="currentCard.title"
-            class="h-full w-full object-cover"
-          />
-          <div
-            v-else
-            class="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-950 p-6 text-center text-lg font-bold text-zinc-400"
-          >
-            {{ currentCard.title }}
+      <!-- Card area (reusing SwipeCard stack with full drag/swipe physics) -->
+      <div class="relative mx-auto flex w-full max-w-[390px] flex-1 min-h-0 items-center justify-center py-2">
+        <template v-if="visibleRunoffCards.length > 0">
+          <div class="relative h-full w-full">
+            <AnimatePresence>
+              <SwipeCard
+                v-for="(item, idx) in [...visibleRunoffCards].reverse()"
+                :key="mediaKey(item)"
+                :item="item"
+                :is-top="idx === visibleRunoffCards.length - 1"
+                :stack-index="visibleRunoffCards.length - 1 - idx"
+                @swipe="(action) => onRunoffSwipe(item, action)"
+              />
+            </AnimatePresence>
           </div>
-
-          <div class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/85 to-transparent p-4 pt-16">
-            <div class="mb-1 flex items-center gap-2 text-[11px] text-zinc-300">
-              <span class="rounded-full bg-white/15 px-2 py-0.5 font-semibold uppercase tracking-wide">
-                {{ currentCard.media_type === 'tv' ? 'TV' : 'Film' }}
-              </span>
-              <span>{{ currentCard.release_year }}</span>
-              <span v-if="currentCard.runtime" class="inline-flex items-center gap-0.5">
-                <Clock class="h-3 w-3" /> {{ currentCard.runtime }}m
-              </span>
-              <span class="inline-flex items-center gap-0.5 text-amber-300">
-                <Star class="h-3 w-3 fill-amber-300" />
-                {{ Number(currentCard.vote_average ?? 0).toFixed(1) }}
-              </span>
-            </div>
-
-            <div class="flex items-start justify-between gap-2">
-              <h3 class="text-xl font-bold leading-tight text-white">
-                {{ currentCard.title }}
-              </h3>
-              <button
-                type="button"
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/50 text-white backdrop-blur-md transition hover:bg-black/70"
-                aria-label="Details"
-                @click="selectedDetail = currentCard"
-              >
-                <Info class="h-4 w-4" />
-              </button>
-            </div>
-
-            <p v-if="currentCard.genres?.length" class="mt-1 text-[11px] text-zinc-300">
-              {{ currentCard.genres.slice(0, 3).join(' · ') }}
-            </p>
-            <p v-if="currentCard.overview" class="mt-1.5 line-clamp-2 text-xs text-zinc-300/90">
-              {{ currentCard.overview }}
-            </p>
-          </div>
-        </motion.div>
+        </template>
 
         <!-- Waiting state when current user finished their deck -->
         <div
