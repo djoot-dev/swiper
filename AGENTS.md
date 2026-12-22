@@ -32,7 +32,7 @@ Always run `bun test && bun run typecheck && bun run build` before committing ch
 - **PostgREST 1,000-row cap:** Users quickly exceed 1,000 swipes across shared spaces. Always paginate swipe reads using `.range()` (`fetchAllSwipesForShared`, `fetchAllSwipesForPersonal` in `src/App.vue`).
 - **RLS inner-join trap:** In shared spaces, **do NOT inner-join `profiles`** (`profiles!inner(type)`) when reading `swipes` or `taste_weights`. `public.profiles` RLS hides co-members' personal profile rows, so an inner join silently drops all partner data. Rely on the co-member RLS `SELECT` policies on `swipes` and `taste_weights` directly.
 - **TMDB `/discover` language filter:** TMDB has no `without_original_language` param. For `non-en` filtering, `tmdb-proxy` uses a pipe-separated `with_original_language` list of major non-English languages and `matchesDiscoveryFilters` filters client-side.
-- **Edge Function sync:** Supabase deploys are separate from Cloudflare deploys. Whenever editing `supabase/functions/tmdb-proxy/index.ts`, also redeploy it to Supabase project `nmfuyldsocydurfqxina` (keep `verify_jwt: true`).
+- **Edge Function sync:** Pushes to `main` touching `supabase/functions/**` auto-deploy `tmdb-proxy` to Supabase project `nmfuyldsocydurfqxina` (keeping `verify_jwt: true`) via `.github/workflows/deploy-supabase-functions.yml` (requires the `SUPABASE_ACCESS_TOKEN` GitHub secret). If deploying manually via MCP, keep `verify_jwt: true`.
 - **Migrations:** Schema, RLS policies, indexes, and RPCs are version-controlled under `supabase/migrations/`.
 
 ## Architecture
