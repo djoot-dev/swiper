@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import { motion } from 'motion-v'
 import {
@@ -77,8 +77,11 @@ const viewingResults = ref(props.initialSession?.status === 'finished')
 const selectedDetail = ref<MediaItem | null>(null)
 const spinningWinner = ref(false)
 const highlightedKey = ref<string | null>(null)
+const tieBreakDone = ref(false)
 
 let channel: RealtimeChannel | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let spinTimer: ReturnType<typeof setTimeout> | null = null
 
 const memberNameById = computed(() => {
   const map = new Map<string, string>()
@@ -164,6 +167,7 @@ const rankedResults = computed<RankedMovieNightItem[]>(() => {
 })
 
 const topTies = computed(() => getTopTieCandidates(rankedResults.value))
+const topTieKeys = computed(() => new Set(topTies.value.map((t) => t.key)))
 
 const canUndoLastVote = computed(() => myVotedCount.value > 0 && session.value?.status === 'active')
 
@@ -190,6 +194,12 @@ watch(allFinishedSwiping, (done) => {
   }
 })
 
+watch(viewingResults, (show) => {
+  if (show && session.value) {
+    void refreshSessionAndVotes(session.value.id)
+  }
+})
+
 watch(
   () => props.initialSession,
   (next) => {
@@ -201,24 +211,123 @@ watch(
   }
 )
 
+function upsertVoteLocal(incoming: MovieNightVote) {
+  const idx = votes.value.findIndex(
+    (v) =>
+      v.user_id === incoming.user_id &&
+      v.media_type === incoming.media_type &&
+      v.tmdb_id === incoming.tmdb_id
+  )
+  if (idx >= 0) {
+    const copy = [...votes.value]
+    copy[idx] = incoming
+    votes.value = copy
+  } else {
+    votes.value = [...votes.value, incoming]
+  }
+}
+
+function deleteVoteLocal(target: Partial<MovieNightVote>) {
+  votes.value = votes.value.filter(
+    (v) =>
+      !(
+        v.user_id === target.user_id &&
+        v.media_type === target.media_type &&
+        v.tmdb_id === target.tmdb_id
+      )
+  )
+}
+
+function applySessionUpdate(updated: MovieNightSession) {
+  session.value = updated
+  emit('sessionChanged', updated.status === 'cancelled' ? null : updated)
+  if (updated.status === 'finished') {
+    viewingResults.value = true
+    if (session.value) {
+      void refreshSessionAndVotes(updated.id)
+    }
+  }
+  if (updated.status === 'cancelled') {
+    emit('close')
+  }
+}
+
+function broadcastEvent(event: string, payload: Record<string, unknown>) {
+  if (!channel) return
+  void channel.send({
+    type: 'broadcast',
+    event,
+    payload,
+  })
+}
+
+async function refreshSessionAndVotes(sessionId: string) {
+  const [sessionRes, votesRes] = await Promise.all([
+    supabase.from('movie_night_sessions').select('*').eq('id', sessionId).maybeSingle(),
+    supabase.from('movie_night_votes').select('*').eq('session_id', sessionId),
+  ])
+
+  if (votesRes.data) {
+    votes.value = votesRes.data as MovieNightVote[]
+  }
+  if (sessionRes.data && session.value?.id === sessionId) {
+    const latest = sessionRes.data as MovieNightSession
+    const changed =
+      latest.status !== session.value.status ||
+      latest.updated_at !== session.value.updated_at ||
+      Boolean(latest.winner) !== Boolean(session.value.winner)
+    if (changed) {
+      applySessionUpdate(latest)
+    }
+  }
+}
+
+function startPolling(sessionId: string) {
+  if (pollTimer) clearInterval(pollTimer)
+  if (isPersonal.value) return
+  pollTimer = setInterval(() => {
+    if (!session.value || session.value.id !== sessionId) return
+    if (session.value.status === 'finished' || session.value.status === 'cancelled') return
+    void refreshSessionAndVotes(sessionId)
+  }, 2500)
+}
+
 function cleanupChannel() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  if (spinTimer) {
+    clearTimeout(spinTimer)
+    spinTimer = null
+  }
   if (channel) {
     supabase.removeChannel(channel)
     channel = null
   }
 }
 
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible' && session.value) {
+    void refreshSessionAndVotes(session.value.id)
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
 async function loadVotesAndSubscribe(sessionId: string) {
   cleanupChannel()
-  const { data } = await supabase
-    .from('movie_night_votes')
-    .select('*')
-    .eq('session_id', sessionId)
-  votes.value = (data ?? []) as MovieNightVote[]
+  await refreshSessionAndVotes(sessionId)
+  startPolling(sessionId)
 
   channel = supabase
     .channel(`movie-night:${sessionId}`, {
-      config: { presence: { key: props.currentUserId } },
+      config: {
+        presence: { key: props.currentUserId },
+        broadcast: { self: false },
+      },
     })
     .on('presence', { event: 'sync' }, () => {
       if (!channel) return
@@ -226,6 +335,30 @@ async function loadVotesAndSubscribe(sessionId: string) {
       const ids = new Set<string>(Object.keys(state))
       ids.add(props.currentUserId)
       onlineUserIds.value = ids
+    })
+    .on('broadcast', { event: 'vote_upsert' }, ({ payload }) => {
+      if (payload && typeof payload === 'object') {
+        upsertVoteLocal(payload as MovieNightVote)
+      }
+    })
+    .on('broadcast', { event: 'vote_delete' }, ({ payload }) => {
+      if (payload && typeof payload === 'object') {
+        deleteVoteLocal(payload as Partial<MovieNightVote>)
+      }
+    })
+    .on('broadcast', { event: 'session_update' }, ({ payload }) => {
+      if (payload && typeof payload === 'object') {
+        applySessionUpdate(payload as MovieNightSession)
+      }
+    })
+    .on('broadcast', { event: 'tiebreak' }, ({ payload }) => {
+      if (payload && typeof payload === 'object' && 'key' in payload) {
+        highlightedKey.value = String((payload as { key: unknown }).key)
+        tieBreakDone.value = Boolean((payload as { done?: unknown }).done)
+        if (tieBreakDone.value) {
+          void scrollToResult(highlightedKey.value)
+        }
+      }
     })
     .on(
       'postgres_changes',
@@ -237,15 +370,7 @@ async function loadVotesAndSubscribe(sessionId: string) {
       },
       (payload) => {
         if (payload.new && typeof payload.new === 'object') {
-          const updated = payload.new as MovieNightSession
-          session.value = updated
-          emit('sessionChanged', updated.status === 'cancelled' ? null : updated)
-          if (updated.status === 'finished') {
-            viewingResults.value = true
-          }
-          if (updated.status === 'cancelled') {
-            emit('close')
-          }
+          applySessionUpdate(payload.new as MovieNightSession)
         }
       }
     )
@@ -259,36 +384,16 @@ async function loadVotesAndSubscribe(sessionId: string) {
       },
       (payload) => {
         if (payload.eventType === 'DELETE') {
-          const old = payload.old as Partial<MovieNightVote>
-          votes.value = votes.value.filter(
-            (v) =>
-              !(
-                v.user_id === old.user_id &&
-                v.media_type === old.media_type &&
-                v.tmdb_id === old.tmdb_id
-              )
-          )
+          deleteVoteLocal(payload.old as Partial<MovieNightVote>)
           return
         }
-        const incoming = payload.new as MovieNightVote
-        const idx = votes.value.findIndex(
-          (v) =>
-            v.user_id === incoming.user_id &&
-            v.media_type === incoming.media_type &&
-            v.tmdb_id === incoming.tmdb_id
-        )
-        if (idx >= 0) {
-          const copy = [...votes.value]
-          copy[idx] = incoming
-          votes.value = copy
-        } else {
-          votes.value = [...votes.value, incoming]
-        }
+        upsertVoteLocal(payload.new as MovieNightVote)
       }
     )
     .subscribe(async (status) => {
       if (status === 'SUBSCRIBED' && channel) {
         await channel.track({ user_id: props.currentUserId, online_at: new Date().toISOString() })
+        await refreshSessionAndVotes(sessionId)
       }
     })
 }
@@ -298,6 +403,7 @@ if (session.value) {
 }
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   cleanupChannel()
 })
 
@@ -356,16 +462,22 @@ async function startRound() {
   const updated = data as MovieNightSession
   session.value = updated
   emit('sessionChanged', updated)
+  broadcastEvent('session_update', updated as unknown as Record<string, unknown>)
 }
 
 async function cancelSession() {
   if (!session.value || actionBusy.value) return
   actionBusy.value = true
-  await supabase
+  const { data } = await supabase
     .from('movie_night_sessions')
     .update({ status: 'cancelled', updated_at: new Date().toISOString() })
     .eq('id', session.value.id)
+    .select('*')
+    .maybeSingle()
   actionBusy.value = false
+  if (data) {
+    broadcastEvent('session_update', data as unknown as Record<string, unknown>)
+  }
   emit('sessionChanged', null)
   emit('close')
 }
@@ -382,19 +494,8 @@ async function castVote(vote: MovieNightVoteValue) {
     created_at: new Date().toISOString(),
   }
 
-  const idx = votes.value.findIndex(
-    (v) =>
-      v.user_id === props.currentUserId &&
-      v.media_type === item.media_type &&
-      v.tmdb_id === item.tmdb_id
-  )
-  if (idx >= 0) {
-    const copy = [...votes.value]
-    copy[idx] = optimistic
-    votes.value = copy
-  } else {
-    votes.value = [...votes.value, optimistic]
-  }
+  upsertVoteLocal(optimistic)
+  broadcastEvent('vote_upsert', optimistic as unknown as Record<string, unknown>)
 
   const { error } = await supabase.from('movie_night_votes').upsert(
     {
@@ -423,14 +524,14 @@ async function undoLastVote() {
   }
   if (!lastItem) return
 
-  votes.value = votes.value.filter(
-    (v) =>
-      !(
-        v.user_id === props.currentUserId &&
-        v.media_type === lastItem!.media_type &&
-        v.tmdb_id === lastItem!.tmdb_id
-      )
-  )
+  const payload = {
+    session_id: session.value.id,
+    user_id: props.currentUserId,
+    media_type: lastItem.media_type,
+    tmdb_id: lastItem.tmdb_id,
+  }
+  deleteVoteLocal(payload)
+  broadcastEvent('vote_delete', payload)
 
   await supabase
     .from('movie_night_votes')
@@ -464,22 +565,40 @@ async function lockWinner(item: MediaItem) {
   session.value = updated
   viewingResults.value = true
   emit('sessionChanged', updated)
+  broadcastEvent('session_update', updated as unknown as Record<string, unknown>)
+}
+
+async function scrollToResult(key: string) {
+  await nextTick()
+  const el = document.querySelector(`[data-result-key="${key}"]`)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 function spinTieBreaker() {
   const pool = topTies.value
   if (pool.length < 2 || spinningWinner.value) return
   spinningWinner.value = true
+  tieBreakDone.value = false
   let ticks = 0
+  let lastKey = highlightedKey.value
   const maxTicks = 12
   const step = () => {
-    const pick = pool[Math.floor(Math.random() * pool.length)]
+    // Alternate cleanly when only 2 items are tied so the animation clearly jumps
+    const candidates = pool.length === 2 ? pool.filter((p) => p.key !== lastKey) : pool
+    const pick = (candidates.length > 0 ? candidates : pool)[
+      Math.floor(Math.random() * (candidates.length > 0 ? candidates.length : pool.length))
+    ]
+    lastKey = pick.key
     highlightedKey.value = pick.key
     ticks += 1
-    if (ticks < maxTicks) {
-      setTimeout(step, 60 + ticks * 14)
+    const done = ticks >= maxTicks
+    broadcastEvent('tiebreak', { key: pick.key, done })
+    if (!done) {
+      spinTimer = setTimeout(step, 65 + ticks * 16)
     } else {
       spinningWinner.value = false
+      tieBreakDone.value = true
+      void scrollToResult(pick.key)
     }
   }
   step()
@@ -1122,10 +1241,11 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <div
           v-for="(entry, idx) in rankedResults"
           :key="entry.key"
-          class="flex items-center gap-3 rounded-2xl border p-2.5 transition"
+          :data-result-key="entry.key"
+          class="flex items-center gap-3 rounded-2xl border p-2.5 transition-all duration-150"
           :class="
             highlightedKey === entry.key
-              ? 'border-amber-400 bg-amber-400/15 shadow-lg shadow-amber-500/20'
+              ? 'scale-[1.02] border-amber-300 bg-amber-400/25 ring-2 ring-amber-400 shadow-xl shadow-amber-500/30'
               : entry.isUnanimousYes
                 ? 'border-emerald-400/35 bg-emerald-500/10'
                 : entry.noCount > 0
@@ -1147,10 +1267,16 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           </button>
 
           <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-[10px] font-bold text-zinc-500">#{{ idx + 1 }}</span>
               <span
-                v-if="entry.isUnanimousYes"
+                v-if="highlightedKey === entry.key && tieBreakDone"
+                class="rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold uppercase text-zinc-950"
+              >
+                Tie-break pick
+              </span>
+              <span
+                v-else-if="entry.isUnanimousYes"
                 class="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300"
               >
                 Unanimous
@@ -1160,6 +1286,12 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
                 class="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-rose-300"
               >
                 Vetoed
+              </span>
+              <span
+                v-if="!session.winner && topTies.length >= 2 && topTieKeys.has(entry.key) && !(highlightedKey === entry.key && tieBreakDone)"
+                class="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200"
+              >
+                Tied
               </span>
             </div>
             <p class="truncate text-sm font-semibold text-white">{{ entry.media.title }}</p>
@@ -1179,10 +1311,15 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             v-if="!session.winner"
             type="button"
             :disabled="actionBusy"
-            class="shrink-0 rounded-xl bg-amber-400/20 px-2.5 py-1.5 text-[11px] font-bold text-amber-200 transition hover:bg-amber-400 hover:text-zinc-950 disabled:opacity-40"
+            class="shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-40"
+            :class="
+              highlightedKey === entry.key && tieBreakDone
+                ? 'bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/30 hover:bg-amber-300'
+                : 'bg-amber-400/20 text-amber-200 hover:bg-amber-400 hover:text-zinc-950'
+            "
             @click="lockWinner(entry.media)"
           >
-            Pick
+            {{ highlightedKey === entry.key && tieBreakDone ? 'Lock in' : 'Pick' }}
           </button>
         </div>
       </div>

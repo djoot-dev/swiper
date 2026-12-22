@@ -100,6 +100,18 @@ create policy "Members can update their own movie night votes"
     )
   );
 
+create policy "Members can delete their own movie night votes"
+  on public.movie_night_votes for delete
+  using (
+    (user_id = (select auth.uid()))
+    and exists (
+      select 1
+      from public.movie_night_sessions s
+      where s.id = movie_night_votes.session_id
+        and private.is_profile_member(s.profile_id)
+    )
+  );
+
 do $$
 begin
   if not exists (
