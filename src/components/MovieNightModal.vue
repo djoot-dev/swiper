@@ -1,0 +1,1184 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, watch } from 'vue'
+import type { RealtimeChannel } from '@supabase/supabase-js'
+import { motion } from 'motion-v'
+import {
+  Check,
+  Clapperboard,
+  Clock,
+  Info,
+  Minus,
+  RotateCcw,
+  Shuffle,
+  Sparkles,
+  Star,
+  Trophy,
+  Users,
+  X,
+} from 'lucide-vue-next'
+import type {
+  MediaFilter,
+  MediaItem,
+  MovieNightFilters,
+  MovieNightSession,
+  MovieNightVote,
+  MovieNightVoteValue,
+  Profile,
+  ProfileMember,
+} from '../types'
+import { supabase } from '../lib/supabase'
+import { posterUrl } from '../lib/tmdb'
+import {
+  buildRunoffDeck,
+  getTopTieCandidates,
+  getUnanimousMatches,
+  mediaKey,
+  rankMovieNightResults,
+  type RankedMovieNightItem,
+  type RunoffEntry,
+} from '../lib/movieNight'
+import MediaDetailModal from './MediaDetailModal.vue'
+
+const props = defineProps<{
+  profile: Profile
+  members: ProfileMember[]
+  currentUserId: string
+  matchEntries: RunoffEntry[]
+  initialSession?: MovieNightSession | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'sessionChanged', session: MovieNightSession | null): void
+}>()
+
+// Setup state
+const setupMode = ref<'runoff' | 'spin'>('runoff')
+const setupFilters = ref<MovieNightFilters>({
+  pool: 'watch_together',
+  mediaType: 'both',
+  maxRuntime: null,
+  deckSize: 15,
+})
+const creating = ref(false)
+const actionBusy = ref(false)
+const errorMsg = ref('')
+
+// Quick Spin state
+const spinWinner = ref<MediaItem | null>(null)
+const quickSpinning = ref(false)
+const showSpinResult = ref(false)
+
+// Active session state
+const session = ref<MovieNightSession | null>(props.initialSession ?? null)
+const votes = ref<MovieNightVote[]>([])
+const onlineUserIds = ref<Set<string>>(new Set([props.currentUserId]))
+const viewingResults = ref(props.initialSession?.status === 'finished')
+const selectedDetail = ref<MediaItem | null>(null)
+const spinningWinner = ref(false)
+const highlightedKey = ref<string | null>(null)
+
+let channel: RealtimeChannel | null = null
+
+const memberNameById = computed(() => {
+  const map = new Map<string, string>()
+  for (const m of props.members) {
+    map.set(m.user_id, m.user_id === props.currentUserId ? 'You' : m.display_name?.trim() || 'Member')
+  }
+  return map
+})
+
+const setupPreviewCount = computed(
+  () => buildRunoffDeck(props.matchEntries, { ...setupFilters.value, deckSize: null }, () => 0.5).length
+)
+
+const setupEffectiveCount = computed(() => {
+  const max = setupFilters.value.deckSize
+  if (!max || max <= 0) return setupPreviewCount.value
+  return Math.min(setupPreviewCount.value, max)
+})
+
+const myVotesByKey = computed(() => {
+  const map = new Map<string, MovieNightVoteValue>()
+  for (const v of votes.value) {
+    if (v.user_id === props.currentUserId) {
+      map.set(`${v.media_type}:${v.tmdb_id}`, v.vote)
+    }
+  }
+  return map
+})
+
+const deck = computed<MediaItem[]>(() => session.value?.deck ?? [])
+
+const nextUnvotedIndex = computed(() => {
+  return deck.value.findIndex((item) => !myVotesByKey.value.has(mediaKey(item)))
+})
+
+const myVotedCount = computed(() => {
+  let count = 0
+  for (const item of deck.value) {
+    if (myVotesByKey.value.has(mediaKey(item))) count += 1
+  }
+  return count
+})
+
+const currentCard = computed<MediaItem | null>(() => {
+  if (nextUnvotedIndex.value === -1) return null
+  return deck.value[nextUnvotedIndex.value] ?? null
+})
+
+const participantIds = computed<string[]>(() => {
+  const ids = new Set<string>()
+  for (const uid of onlineUserIds.value) ids.add(uid)
+  for (const v of votes.value) ids.add(v.user_id)
+  if (props.members.length > 0 && ids.size < 2) {
+    // Include at least all current space members if only 1 has interacted so far
+    for (const m of props.members) ids.add(m.user_id)
+  }
+  return [...ids]
+})
+
+const progressByUser = computed(() => {
+  const counts = new Map<string, number>()
+  const deckKeys = new Set(deck.value.map((d) => mediaKey(d)))
+  for (const v of votes.value) {
+    if (!deckKeys.has(`${v.media_type}:${v.tmdb_id}`)) continue
+    counts.set(v.user_id, (counts.get(v.user_id) ?? 0) + 1)
+  }
+  return participantIds.value.map((uid) => ({
+    userId: uid,
+    name: memberNameById.value.get(uid) ?? 'Member',
+    count: counts.get(uid) ?? 0,
+    online: onlineUserIds.value.has(uid),
+  }))
+})
+
+const unanimousMatches = computed(() => {
+  if (!session.value) return []
+  return getUnanimousMatches(deck.value, votes.value, participantIds.value.length)
+})
+
+const rankedResults = computed<RankedMovieNightItem[]>(() => {
+  if (!session.value) return []
+  return rankMovieNightResults(deck.value, votes.value, participantIds.value.length)
+})
+
+const topTies = computed(() => getTopTieCandidates(rankedResults.value))
+
+const canUndoLastVote = computed(() => myVotedCount.value > 0 && session.value?.status === 'active')
+
+const isHost = computed(() => session.value?.created_by === props.currentUserId)
+
+const phase = computed<'setup' | 'spin' | 'lobby' | 'runoff' | 'results'>(() => {
+  if (!session.value) {
+    return showSpinResult.value ? 'spin' : 'setup'
+  }
+  if (session.value.status === 'lobby') return 'lobby'
+  if (session.value.status === 'finished' || viewingResults.value) return 'results'
+  return 'runoff'
+})
+
+const allFinishedSwiping = computed(() => {
+  if (deck.value.length === 0) return false
+  return progressByUser.value.length > 0 && progressByUser.value.every((p) => p.count >= deck.value.length)
+})
+
+watch(allFinishedSwiping, (done) => {
+  if (done && session.value?.status === 'active') {
+    viewingResults.value = true
+  }
+})
+
+watch(
+  () => props.initialSession,
+  (next) => {
+    if (next && next.id !== session.value?.id) {
+      session.value = next
+      viewingResults.value = next.status === 'finished'
+      void loadVotesAndSubscribe(next.id)
+    }
+  }
+)
+
+function cleanupChannel() {
+  if (channel) {
+    supabase.removeChannel(channel)
+    channel = null
+  }
+}
+
+async function loadVotesAndSubscribe(sessionId: string) {
+  cleanupChannel()
+  const { data } = await supabase
+    .from('movie_night_votes')
+    .select('*')
+    .eq('session_id', sessionId)
+  votes.value = (data ?? []) as MovieNightVote[]
+
+  channel = supabase
+    .channel(`movie-night:${sessionId}`, {
+      config: { presence: { key: props.currentUserId } },
+    })
+    .on('presence', { event: 'sync' }, () => {
+      if (!channel) return
+      const state = channel.presenceState()
+      const ids = new Set<string>(Object.keys(state))
+      ids.add(props.currentUserId)
+      onlineUserIds.value = ids
+    })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'movie_night_sessions',
+        filter: `id=eq.${sessionId}`,
+      },
+      (payload) => {
+        if (payload.new && typeof payload.new === 'object') {
+          const updated = payload.new as MovieNightSession
+          session.value = updated
+          emit('sessionChanged', updated.status === 'cancelled' ? null : updated)
+          if (updated.status === 'finished') {
+            viewingResults.value = true
+          }
+          if (updated.status === 'cancelled') {
+            emit('close')
+          }
+        }
+      }
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'movie_night_votes',
+        filter: `session_id=eq.${sessionId}`,
+      },
+      (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const old = payload.old as Partial<MovieNightVote>
+          votes.value = votes.value.filter(
+            (v) =>
+              !(
+                v.user_id === old.user_id &&
+                v.media_type === old.media_type &&
+                v.tmdb_id === old.tmdb_id
+              )
+          )
+          return
+        }
+        const incoming = payload.new as MovieNightVote
+        const idx = votes.value.findIndex(
+          (v) =>
+            v.user_id === incoming.user_id &&
+            v.media_type === incoming.media_type &&
+            v.tmdb_id === incoming.tmdb_id
+        )
+        if (idx >= 0) {
+          const copy = [...votes.value]
+          copy[idx] = incoming
+          votes.value = copy
+        } else {
+          votes.value = [...votes.value, incoming]
+        }
+      }
+    )
+    .subscribe(async (status) => {
+      if (status === 'SUBSCRIBED' && channel) {
+        await channel.track({ user_id: props.currentUserId, online_at: new Date().toISOString() })
+      }
+    })
+}
+
+if (session.value) {
+  void loadVotesAndSubscribe(session.value.id)
+}
+
+onUnmounted(() => {
+  cleanupChannel()
+})
+
+async function createSession() {
+  if (creating.value) return
+  const builtDeck = buildRunoffDeck(props.matchEntries, setupFilters.value)
+  if (builtDeck.length < 2) {
+    errorMsg.value = 'Need at least 2 matches for a runoff.'
+    return
+  }
+
+  creating.value = true
+  errorMsg.value = ''
+  const { data, error } = await supabase
+    .from('movie_night_sessions')
+    .insert({
+      profile_id: props.profile.id,
+      created_by: props.currentUserId,
+      mode: 'runoff',
+      status: 'lobby',
+      filters: setupFilters.value,
+      deck: builtDeck,
+    })
+    .select('*')
+    .single()
+
+  creating.value = false
+  if (error || !data) {
+    errorMsg.value = error?.message || 'Could not start Movie Night session.'
+    return
+  }
+
+  const created = data as MovieNightSession
+  session.value = created
+  viewingResults.value = false
+  emit('sessionChanged', created)
+  await loadVotesAndSubscribe(created.id)
+}
+
+async function startRound() {
+  if (!session.value || actionBusy.value) return
+  actionBusy.value = true
+  errorMsg.value = ''
+  const { data, error } = await supabase
+    .from('movie_night_sessions')
+    .update({ status: 'active', updated_at: new Date().toISOString() })
+    .eq('id', session.value.id)
+    .select('*')
+    .single()
+  actionBusy.value = false
+  if (error || !data) {
+    errorMsg.value = error?.message || 'Could not start round.'
+    return
+  }
+  const updated = data as MovieNightSession
+  session.value = updated
+  emit('sessionChanged', updated)
+}
+
+async function cancelSession() {
+  if (!session.value || actionBusy.value) return
+  actionBusy.value = true
+  await supabase
+    .from('movie_night_sessions')
+    .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+    .eq('id', session.value.id)
+  actionBusy.value = false
+  emit('sessionChanged', null)
+  emit('close')
+}
+
+async function castVote(vote: MovieNightVoteValue) {
+  if (!session.value || !currentCard.value) return
+  const item = currentCard.value
+  const optimistic: MovieNightVote = {
+    session_id: session.value.id,
+    user_id: props.currentUserId,
+    media_type: item.media_type,
+    tmdb_id: item.tmdb_id,
+    vote,
+    created_at: new Date().toISOString(),
+  }
+
+  const idx = votes.value.findIndex(
+    (v) =>
+      v.user_id === props.currentUserId &&
+      v.media_type === item.media_type &&
+      v.tmdb_id === item.tmdb_id
+  )
+  if (idx >= 0) {
+    const copy = [...votes.value]
+    copy[idx] = optimistic
+    votes.value = copy
+  } else {
+    votes.value = [...votes.value, optimistic]
+  }
+
+  const { error } = await supabase.from('movie_night_votes').upsert(
+    {
+      session_id: session.value.id,
+      user_id: props.currentUserId,
+      media_type: item.media_type,
+      tmdb_id: item.tmdb_id,
+      vote,
+    },
+    { onConflict: 'session_id,user_id,media_type,tmdb_id' }
+  )
+  if (error) {
+    errorMsg.value = error.message
+  }
+}
+
+async function undoLastVote() {
+  if (!session.value || !canUndoLastVote.value) return
+  let lastItem: MediaItem | null = null
+  for (let i = deck.value.length - 1; i >= 0; i--) {
+    const candidate = deck.value[i]
+    if (myVotesByKey.value.has(mediaKey(candidate))) {
+      lastItem = candidate
+      break
+    }
+  }
+  if (!lastItem) return
+
+  votes.value = votes.value.filter(
+    (v) =>
+      !(
+        v.user_id === props.currentUserId &&
+        v.media_type === lastItem!.media_type &&
+        v.tmdb_id === lastItem!.tmdb_id
+      )
+  )
+
+  await supabase
+    .from('movie_night_votes')
+    .delete()
+    .eq('session_id', session.value.id)
+    .eq('user_id', props.currentUserId)
+    .eq('media_type', lastItem.media_type)
+    .eq('tmdb_id', lastItem.tmdb_id)
+}
+
+async function lockWinner(item: MediaItem) {
+  if (!session.value || actionBusy.value) return
+  actionBusy.value = true
+  errorMsg.value = ''
+  const { data, error } = await supabase
+    .from('movie_night_sessions')
+    .update({
+      status: 'finished',
+      winner: item,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', session.value.id)
+    .select('*')
+    .single()
+  actionBusy.value = false
+  if (error || !data) {
+    errorMsg.value = error?.message || 'Could not lock in winner.'
+    return
+  }
+  const updated = data as MovieNightSession
+  session.value = updated
+  viewingResults.value = true
+  emit('sessionChanged', updated)
+}
+
+function spinTieBreaker() {
+  const pool = topTies.value
+  if (pool.length < 2 || spinningWinner.value) return
+  spinningWinner.value = true
+  let ticks = 0
+  const maxTicks = 12
+  const step = () => {
+    const pick = pool[Math.floor(Math.random() * pool.length)]
+    highlightedKey.value = pick.key
+    ticks += 1
+    if (ticks < maxTicks) {
+      setTimeout(step, 60 + ticks * 14)
+    } else {
+      spinningWinner.value = false
+    }
+  }
+  step()
+}
+
+function runQuickSpin() {
+  const pool = buildRunoffDeck(props.matchEntries, { ...setupFilters.value, deckSize: null })
+  if (pool.length === 0) {
+    errorMsg.value = 'No matches fit those filters.'
+    return
+  }
+  errorMsg.value = ''
+  showSpinResult.value = true
+  quickSpinning.value = true
+  let ticks = 0
+  const maxTicks = 10
+  const step = () => {
+    spinWinner.value = pool[Math.floor(Math.random() * pool.length)]
+    ticks += 1
+    if (ticks < maxTicks) {
+      setTimeout(step, 55 + ticks * 12)
+    } else {
+      quickSpinning.value = false
+    }
+  }
+  step()
+}
+
+function voteChipClass(vote?: MovieNightVoteValue): string {
+  if (vote === 'yes') return 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30'
+  if (vote === 'maybe') return 'bg-amber-500/20 text-amber-200 border-amber-400/30'
+  if (vote === 'no') return 'bg-rose-500/20 text-rose-300 border-rose-400/30'
+  return 'bg-white/5 text-zinc-500 border-white/10'
+}
+
+function voteSymbol(vote?: MovieNightVoteValue): string {
+  if (vote === 'yes') return '✓'
+  if (vote === 'maybe') return '~'
+  if (vote === 'no') return '✕'
+  return '·'
+}
+</script>
+
+<template>
+  <div class="fixed inset-0 z-50 flex flex-col bg-zinc-950/95 backdrop-blur-xl pt-safe pb-safe">
+    <!-- Top Header -->
+    <div class="mx-auto flex w-full max-w-md items-center justify-between px-4 py-3 border-b border-white/10">
+      <div class="flex min-w-0 items-center gap-2">
+        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-400/15 text-amber-300">
+          <Clapperboard class="h-4 w-4" />
+        </div>
+        <div class="min-w-0">
+          <h2 class="truncate text-sm font-bold text-white">Movie Night</h2>
+          <p class="truncate text-[10px] text-zinc-400">
+            {{ profile.name }} ·
+            {{ phase === 'spin' || (phase === 'setup' && setupMode === 'spin') ? 'Quick spin' : 'Isolated runoff' }}
+          </p>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-300 transition hover:bg-white/10 hover:text-white"
+        aria-label="Close Movie Night"
+        @click="emit('close')"
+      >
+        <X class="h-4 w-4" />
+      </button>
+    </div>
+
+    <p v-if="errorMsg" class="mx-auto mt-2 w-full max-w-md px-4 text-xs text-rose-300">
+      {{ errorMsg }}
+    </p>
+
+    <!-- PHASE: SETUP -->
+    <div v-if="phase === 'setup'" class="mx-auto flex w-full max-w-md flex-1 flex-col overflow-y-auto px-4 py-5 no-scrollbar">
+      <!-- Mode Switcher -->
+      <div class="mb-5 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          class="flex flex-col items-start rounded-2xl border p-3 text-left transition"
+          :class="
+            setupMode === 'runoff'
+              ? 'border-amber-400/50 bg-amber-400/15 text-white'
+              : 'border-white/10 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200'
+          "
+          @click="setupMode = 'runoff'; errorMsg = ''"
+        >
+          <span class="inline-flex items-center gap-1.5 text-xs font-bold" :class="setupMode === 'runoff' ? 'text-amber-300' : 'text-zinc-200'">
+            <Clapperboard class="h-3.5 w-3.5" />
+            Live Runoff
+          </span>
+          <span class="mt-1 text-[10px] leading-snug text-zinc-400">
+            Vote on a shortlist together
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="flex flex-col items-start rounded-2xl border p-3 text-left transition"
+          :class="
+            setupMode === 'spin'
+              ? 'border-amber-400/50 bg-amber-400/15 text-white'
+              : 'border-white/10 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200'
+          "
+          @click="setupMode = 'spin'; errorMsg = ''"
+        >
+          <span class="inline-flex items-center gap-1.5 text-xs font-bold" :class="setupMode === 'spin' ? 'text-amber-300' : 'text-zinc-200'">
+            <Shuffle class="h-3.5 w-3.5" />
+            Quick Spin
+          </span>
+          <span class="mt-1 text-[10px] leading-snug text-zinc-400">
+            Randomly pick one match now
+          </span>
+        </button>
+      </div>
+
+      <p class="text-xs leading-relaxed text-zinc-400">
+        {{
+          setupMode === 'runoff'
+            ? "Swipe a shared shortlist of your mutual matches to pick tonight's watch. Votes stay isolated to this session and won't change your personal swipes."
+            : 'Let roulette pick a random match from the filters below.'
+        }}
+      </p>
+
+      <div class="mt-5 space-y-5">
+        <!-- Pool -->
+        <div>
+          <label class="mb-2 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Match Pool
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              class="rounded-xl border px-3 py-2.5 text-xs font-semibold transition"
+              :class="
+                setupFilters.pool === 'watch_together'
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="setupFilters.pool = 'watch_together'"
+            >
+              Watch together
+            </button>
+            <button
+              type="button"
+              class="rounded-xl border px-3 py-2.5 text-xs font-semibold transition"
+              :class="
+                setupFilters.pool === 'all'
+                  ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="setupFilters.pool = 'all'"
+            >
+              All matches
+            </button>
+          </div>
+        </div>
+
+        <!-- Media type -->
+        <div>
+          <label class="mb-2 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Format
+          </label>
+          <div class="grid grid-cols-3 gap-2">
+            <button
+              v-for="opt in [
+                { id: 'both', label: 'Both' },
+                { id: 'movie', label: 'Movies' },
+                { id: 'tv', label: 'TV' },
+              ]"
+              :key="opt.id"
+              type="button"
+              class="rounded-xl border px-3 py-2 text-xs font-semibold transition"
+              :class="
+                setupFilters.mediaType === opt.id
+                  ? 'border-white/30 bg-white text-zinc-950'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="setupFilters.mediaType = opt.id as MediaFilter"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Max runtime -->
+        <div>
+          <label class="mb-2 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Max Runtime
+          </label>
+          <div class="grid grid-cols-4 gap-1.5">
+            <button
+              v-for="opt in [
+                { value: null, label: 'Any' },
+                { value: 100, label: '≤100m' },
+                { value: 125, label: '≤125m' },
+                { value: 150, label: '≤150m' },
+              ]"
+              :key="String(opt.value)"
+              type="button"
+              class="rounded-xl border px-2 py-2 text-xs font-semibold transition"
+              :class="
+                setupFilters.maxRuntime === opt.value
+                  ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="setupFilters.maxRuntime = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Deck size (Runoff only) -->
+        <div v-if="setupMode === 'runoff'">
+          <label class="mb-2 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Deck Size
+          </label>
+          <div class="grid grid-cols-4 gap-1.5">
+            <button
+              v-for="opt in [
+                { value: 10, label: '10' },
+                { value: 15, label: '15' },
+                { value: 20, label: '20' },
+                { value: null, label: 'All' },
+              ]"
+              :key="String(opt.value)"
+              type="button"
+              class="rounded-xl border px-2 py-2 text-xs font-semibold transition"
+              :class="
+                setupFilters.deckSize === opt.value
+                  ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="setupFilters.deckSize = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-auto pt-6">
+        <div class="mb-3 rounded-2xl border border-white/10 bg-zinc-900/70 px-4 py-3 text-center">
+          <p v-if="setupMode === 'runoff'" class="text-xs text-zinc-300">
+            <strong class="text-white">{{ setupEffectiveCount }}</strong>
+            title{{ setupEffectiveCount === 1 ? '' : 's' }} in this runoff
+            <span v-if="setupPreviewCount > setupEffectiveCount" class="text-zinc-500">
+              (shuffled from {{ setupPreviewCount }})
+            </span>
+          </p>
+          <p v-else class="text-xs text-zinc-300">
+            Spinning from
+            <strong class="text-white">{{ setupPreviewCount }}</strong>
+            matching title{{ setupPreviewCount === 1 ? '' : 's' }}
+          </p>
+        </div>
+
+        <button
+          v-if="setupMode === 'runoff'"
+          type="button"
+          :disabled="creating || setupEffectiveCount < 2"
+          class="w-full rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 py-3.5 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-200 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+          @click="createSession"
+        >
+          {{ creating ? 'Creating lobby…' : setupEffectiveCount < 2 ? 'Need at least 2 matches' : 'Start Lobby' }}
+        </button>
+
+        <button
+          v-else
+          type="button"
+          :disabled="setupPreviewCount < 1"
+          class="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 py-3.5 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-200 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+          @click="runQuickSpin"
+        >
+          <Shuffle class="h-4 w-4" />
+          {{ setupPreviewCount < 1 ? 'No matches in filter' : 'Spin Now' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- PHASE: QUICK SPIN RESULT -->
+    <div v-else-if="phase === 'spin'" class="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-6">
+      <motion.div
+        v-if="spinWinner"
+        :key="quickSpinning ? 'spinning' : mediaKey(spinWinner)"
+        :initial="{ scale: 0.94, opacity: 0.85 }"
+        :animate="{ scale: 1, opacity: 1 }"
+        :transition="{ type: 'spring', stiffness: 320, damping: 24 }"
+        class="w-full max-w-xs rounded-[28px] border border-amber-400/35 bg-zinc-900 p-5 text-center shadow-2xl"
+      >
+        <p class="mb-3 inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-amber-300">
+          <Shuffle class="h-3.5 w-3.5" :class="quickSpinning ? 'animate-spin' : ''" />
+          {{ quickSpinning ? 'Picking…' : "Tonight's Pick" }}
+        </p>
+
+        <div class="mx-auto mb-3 aspect-[2/3] w-44 overflow-hidden rounded-2xl bg-zinc-800 shadow-lg">
+          <img
+            v-if="posterUrl(spinWinner.poster_path)"
+            :src="posterUrl(spinWinner.poster_path)!"
+            :alt="spinWinner.title"
+            class="h-full w-full object-cover"
+          />
+          <div v-else class="flex h-full w-full items-center justify-center p-4 text-sm font-bold text-zinc-400">
+            {{ spinWinner.title }}
+          </div>
+        </div>
+
+        <h3 class="truncate text-lg font-bold text-white">{{ spinWinner.title }}</h3>
+        <p class="mt-0.5 text-xs text-zinc-400">
+          {{ spinWinner.release_year }}
+          <span v-if="spinWinner.runtime"> · {{ spinWinner.runtime }}m</span>
+          · ★ {{ Number(spinWinner.vote_average ?? 0).toFixed(1) }}
+        </p>
+
+        <div class="mt-5 flex flex-col gap-2">
+          <button
+            type="button"
+            :disabled="quickSpinning"
+            class="w-full rounded-xl bg-gradient-to-r from-amber-300 to-amber-500 py-2.5 text-xs font-bold text-zinc-950 transition hover:from-amber-200 hover:to-amber-400 disabled:opacity-50"
+            @click="selectedDetail = spinWinner"
+          >
+            Details & Where to Watch
+          </button>
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="flex-1 rounded-xl border border-white/10 bg-white/5 py-2.5 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
+              @click="showSpinResult = false"
+            >
+              ← Back
+            </button>
+            <button
+              type="button"
+              :disabled="quickSpinning"
+              class="flex-1 rounded-xl border border-amber-400/35 bg-amber-400/15 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25 disabled:opacity-50"
+              @click="runQuickSpin"
+            >
+              Spin again
+            </button>
+          </div>
+        </div>
+      </motion.div>
+    </div>
+
+    <!-- PHASE: LOBBY -->
+    <div v-else-if="phase === 'lobby' && session" class="mx-auto flex w-full max-w-md flex-1 flex-col px-4 py-6">
+      <div class="rounded-3xl border border-amber-400/25 bg-zinc-900/80 p-5 text-center">
+        <div class="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-400/15 text-amber-300">
+          <Users class="h-6 w-6" />
+        </div>
+        <h3 class="text-lg font-bold text-white">Ready to pick tonight's watch</h3>
+        <p class="mt-1 text-xs text-zinc-400">
+          {{ deck.length }} titles queued
+          <span v-if="session.filters?.maxRuntime"> · ≤ {{ session.filters.maxRuntime }}m</span>
+          · {{ session.filters?.pool === 'watch_together' ? 'Watch together' : 'All matches' }}
+        </p>
+
+        <div class="mt-5 flex flex-wrap justify-center gap-2">
+          <div
+            v-for="m in members"
+            :key="m.user_id"
+            class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium"
+            :class="
+              onlineUserIds.has(m.user_id)
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                : 'border-white/10 bg-white/5 text-zinc-400'
+            "
+          >
+            <span
+              class="h-2 w-2 rounded-full"
+              :class="onlineUserIds.has(m.user_id) ? 'bg-emerald-400' : 'bg-zinc-600'"
+            />
+            {{ memberNameById.get(m.user_id) ?? 'Member' }}
+          </div>
+        </div>
+
+        <p class="mt-4 text-[11px] text-zinc-500">
+          Everyone in <strong class="text-zinc-300">{{ profile.name }}</strong> will see a live join banner in Matches. You can also start now and others can catch up.
+        </p>
+      </div>
+
+      <div class="mt-auto flex flex-col gap-2 pt-6">
+        <button
+          type="button"
+          :disabled="actionBusy"
+          class="w-full rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 py-3.5 text-sm font-bold text-zinc-950 transition hover:from-amber-200 hover:to-amber-400 disabled:opacity-50"
+          @click="startRound"
+        >
+          {{ actionBusy ? 'Starting…' : 'Start Round' }}
+        </button>
+        <button
+          v-if="isHost"
+          type="button"
+          :disabled="actionBusy"
+          class="w-full rounded-2xl border border-white/10 bg-white/5 py-2.5 text-xs font-semibold text-zinc-300 transition hover:bg-white/10"
+          @click="cancelSession"
+        >
+          Cancel Session
+        </button>
+      </div>
+    </div>
+
+    <!-- PHASE: RUNOFF -->
+    <div v-else-if="phase === 'runoff' && session" class="mx-auto flex w-full max-w-md flex-1 flex-col px-4 py-3 overflow-hidden">
+      <!-- Live participant progress -->
+      <div class="mb-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
+        <div
+          v-for="p in progressByUser"
+          :key="p.userId"
+          class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-zinc-900/90 px-2.5 py-1 text-[11px] font-medium text-zinc-300"
+        >
+          <span
+            class="h-1.5 w-1.5 rounded-full"
+            :class="p.online ? 'bg-emerald-400' : 'bg-zinc-600'"
+          />
+          <span>{{ p.name }}:</span>
+          <strong class="text-white">{{ p.count }}/{{ deck.length }}</strong>
+        </div>
+      </div>
+
+      <!-- Optional early finish pill when unanimous match exists -->
+      <button
+        v-if="unanimousMatches.length > 0"
+        type="button"
+        class="mb-2 flex w-full items-center justify-between rounded-2xl border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2 text-left transition hover:bg-emerald-500/20"
+        @click="viewingResults = true"
+      >
+        <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+          <Sparkles class="h-3.5 w-3.5" />
+          {{ unanimousMatches.length }} match{{ unanimousMatches.length === 1 ? '' : 'es' }} found!
+        </span>
+        <span class="text-[11px] font-bold text-emerald-300">Finish now →</span>
+      </button>
+
+      <!-- Card area -->
+      <div class="relative flex flex-1 items-center justify-center py-2">
+        <motion.div
+          v-if="currentCard"
+          :key="mediaKey(currentCard)"
+          :initial="{ scale: 0.94, opacity: 0, y: 12 }"
+          :animate="{ scale: 1, opacity: 1, y: 0 }"
+          :transition="{ type: 'spring', stiffness: 320, damping: 26 }"
+          class="relative flex h-full max-h-[480px] w-full flex-col overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl"
+        >
+          <img
+            v-if="posterUrl(currentCard.poster_path)"
+            :src="posterUrl(currentCard.poster_path)!"
+            :alt="currentCard.title"
+            class="h-full w-full object-cover"
+          />
+          <div
+            v-else
+            class="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-800 to-zinc-950 p-6 text-center text-lg font-bold text-zinc-400"
+          >
+            {{ currentCard.title }}
+          </div>
+
+          <div class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black via-black/85 to-transparent p-4 pt-16">
+            <div class="mb-1 flex items-center gap-2 text-[11px] text-zinc-300">
+              <span class="rounded-full bg-white/15 px-2 py-0.5 font-semibold uppercase tracking-wide">
+                {{ currentCard.media_type === 'tv' ? 'TV' : 'Film' }}
+              </span>
+              <span>{{ currentCard.release_year }}</span>
+              <span v-if="currentCard.runtime" class="inline-flex items-center gap-0.5">
+                <Clock class="h-3 w-3" /> {{ currentCard.runtime }}m
+              </span>
+              <span class="inline-flex items-center gap-0.5 text-amber-300">
+                <Star class="h-3 w-3 fill-amber-300" />
+                {{ Number(currentCard.vote_average ?? 0).toFixed(1) }}
+              </span>
+            </div>
+
+            <div class="flex items-start justify-between gap-2">
+              <h3 class="text-xl font-bold leading-tight text-white">
+                {{ currentCard.title }}
+              </h3>
+              <button
+                type="button"
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/50 text-white backdrop-blur-md transition hover:bg-black/70"
+                aria-label="Details"
+                @click="selectedDetail = currentCard"
+              >
+                <Info class="h-4 w-4" />
+              </button>
+            </div>
+
+            <p v-if="currentCard.genres?.length" class="mt-1 text-[11px] text-zinc-300">
+              {{ currentCard.genres.slice(0, 3).join(' · ') }}
+            </p>
+            <p v-if="currentCard.overview" class="mt-1.5 line-clamp-2 text-xs text-zinc-300/90">
+              {{ currentCard.overview }}
+            </p>
+          </div>
+        </motion.div>
+
+        <!-- Waiting state when current user finished their deck -->
+        <div
+          v-else
+          class="w-full rounded-3xl border border-white/10 bg-zinc-900/80 p-6 text-center"
+        >
+          <Sparkles class="mx-auto mb-3 h-7 w-7 text-amber-300" />
+          <h3 class="text-lg font-bold text-white">You're all done!</h3>
+          <p class="mt-1 text-xs text-zinc-400">
+            Waiting for everyone else to finish voting, or peek at the current standings.
+          </p>
+          <button
+            type="button"
+            class="mt-5 w-full rounded-2xl bg-amber-400 py-3 text-sm font-bold text-zinc-950 transition hover:bg-amber-300"
+            @click="viewingResults = true"
+          >
+            View Standings
+          </button>
+        </div>
+      </div>
+
+      <!-- 3-way Vote Controls -->
+      <div v-if="currentCard" class="mt-2 flex items-center justify-center gap-4 pb-2">
+        <button
+          type="button"
+          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-zinc-900 text-zinc-400 transition hover:text-white disabled:opacity-30"
+          :disabled="!canUndoLastVote"
+          aria-label="Undo last vote"
+          @click="undoLastVote"
+        >
+          <RotateCcw class="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          class="flex h-14 w-14 items-center justify-center rounded-full border border-rose-400/40 bg-rose-500/15 text-rose-300 shadow-lg transition active:scale-95 hover:bg-rose-500/25"
+          aria-label="Not tonight"
+          @click="castVote('no')"
+        >
+          <X class="h-7 w-7" />
+        </button>
+
+        <button
+          type="button"
+          class="flex h-12 w-12 items-center justify-center rounded-full border border-amber-400/40 bg-amber-500/15 text-amber-200 shadow-lg transition active:scale-95 hover:bg-amber-500/25"
+          aria-label="Maybe"
+          @click="castVote('maybe')"
+        >
+          <Minus class="h-6 w-6" />
+        </button>
+
+        <button
+          type="button"
+          class="flex h-14 w-14 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/20 text-emerald-300 shadow-lg transition active:scale-95 hover:bg-emerald-500/30"
+          aria-label="Yes tonight"
+          @click="castVote('yes')"
+        >
+          <Check class="h-7 w-7" />
+        </button>
+
+        <button
+          type="button"
+          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-zinc-900 text-zinc-400 transition hover:text-white"
+          aria-label="View standings"
+          @click="viewingResults = true"
+        >
+          <Trophy class="h-4 w-4" />
+        </button>
+      </div>
+    </div>
+
+    <!-- PHASE: RESULTS -->
+    <div v-else-if="phase === 'results' && session" class="mx-auto flex w-full max-w-md flex-1 flex-col overflow-y-auto px-4 py-4 no-scrollbar">
+      <!-- Locked-in Winner Banner -->
+      <div
+        v-if="session.winner"
+        class="mb-4 rounded-3xl border border-amber-400/40 bg-gradient-to-br from-amber-400/15 via-zinc-900 to-zinc-900 p-4 text-center"
+      >
+        <p class="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-widest text-amber-300">
+          <Trophy class="h-3.5 w-3.5" />
+          Tonight's Pick
+        </p>
+        <div class="mt-2.5 flex items-center gap-3 text-left">
+          <img
+            v-if="posterUrl(session.winner.poster_path)"
+            :src="posterUrl(session.winner.poster_path)!"
+            :alt="session.winner.title"
+            class="h-20 w-14 shrink-0 rounded-xl object-cover"
+          />
+          <div class="min-w-0 flex-1">
+            <h3 class="truncate text-base font-bold text-white">{{ session.winner.title }}</h3>
+            <p class="text-[11px] text-zinc-400">
+              {{ session.winner.release_year }}
+              <span v-if="session.winner.runtime"> · {{ session.winner.runtime }}m</span>
+              · ★ {{ Number(session.winner.vote_average ?? 0).toFixed(1) }}
+            </p>
+            <button
+              type="button"
+              class="mt-2 rounded-lg bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-zinc-950 transition hover:bg-amber-300"
+              @click="selectedDetail = session.winner"
+            >
+              Details & Where to Watch
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Actions row -->
+      <div class="mb-3 flex items-center gap-2">
+        <button
+          v-if="session.status === 'active' && currentCard"
+          type="button"
+          class="flex-1 rounded-xl border border-white/10 bg-zinc-900 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
+          @click="viewingResults = false"
+        >
+          ← Keep swiping
+        </button>
+        <button
+          v-if="!session.winner && topTies.length >= 2"
+          type="button"
+          class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25"
+          :disabled="spinningWinner"
+          @click="spinTieBreaker"
+        >
+          <Shuffle class="h-3.5 w-3.5" />
+          {{ spinningWinner ? 'Spinning…' : `Break tie (${topTies.length})` }}
+        </button>
+      </div>
+
+      <!-- Ranked List -->
+      <div class="space-y-2 pb-6">
+        <div
+          v-for="(entry, idx) in rankedResults"
+          :key="entry.key"
+          class="flex items-center gap-3 rounded-2xl border p-2.5 transition"
+          :class="
+            highlightedKey === entry.key
+              ? 'border-amber-400 bg-amber-400/15 shadow-lg shadow-amber-500/20'
+              : entry.isUnanimousYes
+                ? 'border-emerald-400/35 bg-emerald-500/10'
+                : entry.noCount > 0
+                  ? 'border-white/5 bg-zinc-900/40 opacity-65'
+                  : 'border-white/10 bg-zinc-900/80'
+          "
+        >
+          <button
+            type="button"
+            class="h-16 w-11 shrink-0 overflow-hidden rounded-lg bg-zinc-800"
+            @click="selectedDetail = entry.media"
+          >
+            <img
+              v-if="posterUrl(entry.media.poster_path)"
+              :src="posterUrl(entry.media.poster_path)!"
+              :alt="entry.media.title"
+              class="h-full w-full object-cover"
+            />
+          </button>
+
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-1.5">
+              <span class="text-[10px] font-bold text-zinc-500">#{{ idx + 1 }}</span>
+              <span
+                v-if="entry.isUnanimousYes"
+                class="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-emerald-300"
+              >
+                Unanimous
+              </span>
+              <span
+                v-else-if="entry.noCount > 0"
+                class="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-rose-300"
+              >
+                Vetoed
+              </span>
+            </div>
+            <p class="truncate text-sm font-semibold text-white">{{ entry.media.title }}</p>
+            <div class="mt-1 flex flex-wrap gap-1">
+              <span
+                v-for="uid in participantIds"
+                :key="uid"
+                class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium"
+                :class="voteChipClass(entry.votesByUser[uid])"
+              >
+                {{ memberNameById.get(uid) ?? 'Member' }} {{ voteSymbol(entry.votesByUser[uid]) }}
+              </span>
+            </div>
+          </div>
+
+          <button
+            v-if="!session.winner"
+            type="button"
+            :disabled="actionBusy"
+            class="shrink-0 rounded-xl bg-amber-400/20 px-2.5 py-1.5 text-[11px] font-bold text-amber-200 transition hover:bg-amber-400 hover:text-zinc-950 disabled:opacity-40"
+            @click="lockWinner(entry.media)"
+          >
+            Pick
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Detail Modal -->
+    <MediaDetailModal
+      v-if="selectedDetail"
+      :item="selectedDetail"
+      @close="selectedDetail = null"
+    />
+  </div>
+</template>

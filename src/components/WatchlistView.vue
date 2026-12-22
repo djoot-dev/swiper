@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { motion } from 'motion-v'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import type { RealtimeChannel } from '@supabase/supabase-js'
 import {
   Bookmark,
+  Clapperboard,
   Heart,
   Users,
   Trash2,
@@ -11,20 +12,21 @@ import {
   Tv,
   Sparkles,
   Search,
-  Shuffle,
   Check,
-  X,
 } from 'lucide-vue-next'
 import type {
   MediaFilter,
   MediaItem,
+  MovieNightSession,
   Profile,
   ProfileMember,
   SwipeAction,
   SwipeRecord,
 } from '../types'
+import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
 import MediaDetailModal from './MediaDetailModal.vue'
+import MovieNightModal from './MovieNightModal.vue'
 
 const props = defineProps<{
   activeProfile: Profile | null
@@ -62,10 +64,91 @@ const mediaFilter = ref<MediaFilter>('both')
 const sortBy = ref<'recent' | 'rating' | 'year' | 'title'>('recent')
 
 const selectedMedia = ref<MediaItem | null>(null)
-const showPicker = ref(false)
-const pickerMaxRuntime = ref<number | null>(null)
-const pickedWinner = ref<MediaItem | null>(null)
-const spinning = ref(false)
+
+const showMovieNight = ref(false)
+const activeMovieNight = ref<MovieNightSession | null>(null)
+const movieNightInitial = ref<MovieNightSession | null>(null)
+let movieNightChannel: RealtimeChannel | null = null
+
+function cleanupMovieNightChannel() {
+  if (movieNightChannel) {
+    supabase.removeChannel(movieNightChannel)
+    movieNightChannel = null
+  }
+}
+
+async function syncMovieNightSession() {
+  cleanupMovieNightChannel()
+  const profile = props.activeProfile
+  if (!profile || profile.type !== 'shared') {
+    activeMovieNight.value = null
+    return
+  }
+
+  const { data } = await supabase
+    .from('movie_night_sessions')
+    .select('*')
+    .eq('profile_id', profile.id)
+    .in('status', ['lobby', 'active'])
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  activeMovieNight.value = (data as MovieNightSession | null) ?? null
+
+  movieNightChannel = supabase
+    .channel(`movie-night-banner:${profile.id}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'movie_night_sessions',
+        filter: `profile_id=eq.${profile.id}`,
+      },
+      (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const oldId = (payload.old as Partial<MovieNightSession>)?.id
+          if (oldId && activeMovieNight.value?.id === oldId) {
+            activeMovieNight.value = null
+          }
+          return
+        }
+        const row = payload.new as MovieNightSession
+        if (row.status === 'lobby' || row.status === 'active') {
+          activeMovieNight.value = row
+        } else if (activeMovieNight.value?.id === row.id) {
+          activeMovieNight.value = null
+        }
+      }
+    )
+    .subscribe()
+}
+
+watch(
+  () => props.activeProfile?.id,
+  () => {
+    void syncMovieNightSession()
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  cleanupMovieNightChannel()
+})
+
+function openNewMovieNight() {
+  movieNightInitial.value = activeMovieNight.value
+  showMovieNight.value = true
+}
+
+function onMovieNightSessionChanged(next: MovieNightSession | null) {
+  if (next && (next.status === 'lobby' || next.status === 'active')) {
+    activeMovieNight.value = next
+  } else {
+    activeMovieNight.value = null
+  }
+}
 
 const memberNameById = computed(() => {
   const map = new Map<string, string>()
@@ -187,41 +270,6 @@ const currentList = computed(() => {
     .filter((s) => passesSearchAndMedia(s.media_snapshot))
     .sort((a, b) => compareMedia(a.media_snapshot, b.media_snapshot, a.updated_at, b.updated_at))
 })
-
-const pickerPool = computed(() =>
-  filteredMatches.value.filter((m) => {
-    if (!pickerMaxRuntime.value) return true
-    if (!m.media.runtime) return true
-    return m.media.runtime <= pickerMaxRuntime.value
-  })
-)
-
-function openPicker() {
-  showPicker.value = true
-  spinPicker()
-}
-
-function spinPicker() {
-  const pool = pickerPool.value
-  if (pool.length === 0) {
-    pickedWinner.value = null
-    return
-  }
-  spinning.value = true
-  let ticks = 0
-  const maxTicks = 10
-  const step = () => {
-    const pick = pool[Math.floor(Math.random() * pool.length)]
-    pickedWinner.value = pick.media
-    ticks += 1
-    if (ticks < maxTicks) {
-      setTimeout(step, 55 + ticks * 12)
-    } else {
-      spinning.value = false
-    }
-  }
-  step()
-}
 
 function kindBadge(kind: MatchKind): { label: string; cls: string } {
   if (kind === 'both_watchlist') {
@@ -361,7 +409,33 @@ function onDetailRemove(item: MediaItem) {
       </select>
     </div>
 
-    <!-- Film / TV + Match Rule Filter Chips + Pick for Us -->
+    <!-- Single Movie Night entry point (Matches tab in shared space) -->
+    <div
+      v-if="subTab === 'matches' && activeProfile?.type === 'shared' && (matches.length >= 1 || activeMovieNight)"
+      class="mb-2.5"
+    >
+      <button
+        type="button"
+        class="inline-flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition"
+        :class="
+          activeMovieNight
+            ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+            : 'border-amber-400/40 bg-gradient-to-r from-amber-400/20 to-amber-500/15 text-amber-200 hover:from-amber-400/30 hover:to-amber-500/25'
+        "
+        @click="openNewMovieNight"
+      >
+        <Clapperboard class="h-3.5 w-3.5 shrink-0" />
+        <span class="truncate">
+          {{ activeMovieNight ? 'Join live Movie Night' : 'Movie Night' }}
+        </span>
+        <span
+          v-if="activeMovieNight"
+          class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400"
+        />
+      </button>
+    </div>
+
+    <!-- Film / TV + Match Rule Filter Chips -->
     <div class="mb-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
       <button
         v-for="opt in [
@@ -407,15 +481,6 @@ function onDetailRemove(item: MediaItem) {
           @click="matchFilter = matchFilter === 'both_loved' ? 'all' : 'both_loved'"
         >
           Both Loved
-        </button>
-        <button
-          v-if="filteredMatches.length >= 2"
-          type="button"
-          class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/25"
-          @click="openPicker"
-        >
-          <Shuffle class="h-3 w-3" />
-          Pick for us
         </button>
       </template>
     </div>
@@ -619,96 +684,6 @@ function onDetailRemove(item: MediaItem) {
     </div>
     </template>
 
-    <!-- Pick for Us Roulette Modal -->
-    <div
-      v-if="showPicker"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-5 backdrop-blur-md"
-      @click="showPicker = false"
-    >
-      <motion.div
-        :initial="{ scale: 0.9, opacity: 0 }"
-        :animate="{ scale: 1, opacity: 1 }"
-        :transition="{ type: 'spring', stiffness: 320, damping: 24 }"
-        class="w-full max-w-xs rounded-[28px] border border-amber-400/30 bg-zinc-900 p-5 text-center shadow-2xl"
-        @click.stop
-      >
-        <div class="mb-3 flex items-center justify-between">
-          <span class="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-400">
-            <Shuffle class="h-3.5 w-3.5" />
-            Tonight's Pick
-          </span>
-          <button
-            type="button"
-            class="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-zinc-300"
-            @click="showPicker = false"
-          >
-            <X class="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div class="mb-4 flex justify-center gap-1.5">
-          <button
-            v-for="rt in [
-              { val: null, label: 'Any length' },
-              { val: 110, label: '≤ 110m' },
-              { val: 130, label: '≤ 130m' },
-            ]"
-            :key="String(rt.val)"
-            type="button"
-            class="rounded-full border px-2.5 py-1 text-[10px] font-semibold transition"
-            :class="
-              pickerMaxRuntime === rt.val
-                ? 'border-amber-400/50 bg-amber-400/20 text-amber-200'
-                : 'border-white/10 bg-zinc-950/60 text-zinc-400'
-            "
-            @click="pickerMaxRuntime = rt.val; spinPicker()"
-          >
-            {{ rt.label }}
-          </button>
-        </div>
-
-        <div v-if="pickedWinner" class="space-y-3">
-          <div class="mx-auto h-52 w-36 overflow-hidden rounded-2xl border border-white/15 shadow-xl">
-            <img
-              v-if="posterUrl(pickedWinner.poster_path)"
-              :src="posterUrl(pickedWinner.poster_path)!"
-              :alt="pickedWinner.title"
-              referrerpolicy="no-referrer"
-              class="h-full w-full object-cover transition duration-150"
-              :class="spinning ? 'scale-105 opacity-80' : 'scale-100 opacity-100'"
-            />
-          </div>
-          <div>
-            <h4 class="text-lg font-bold text-white">{{ pickedWinner.title }}</h4>
-            <p class="mt-0.5 text-xs text-zinc-400">
-              {{ pickedWinner.release_year }}
-              <span v-if="pickedWinner.runtime"> · {{ pickedWinner.runtime }}m</span>
-              · ★ {{ Number(pickedWinner.vote_average ?? 0).toFixed(1) }}
-            </p>
-          </div>
-          <div class="flex gap-2 pt-1">
-            <button
-              type="button"
-              class="flex-1 rounded-xl border border-white/10 bg-white/10 py-2.5 text-xs font-semibold text-white transition hover:bg-white/15"
-              @click="spinPicker"
-            >
-              Spin again
-            </button>
-            <button
-              type="button"
-              class="flex-1 rounded-xl bg-amber-400 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
-              @click="selectedMedia = pickedWinner; showPicker = false"
-            >
-              Details
-            </button>
-          </div>
-        </div>
-        <p v-else class="py-8 text-xs text-zinc-400">
-          No matches fit that runtime filter.
-        </p>
-      </motion.div>
-    </div>
-
     <!-- Detail Modal -->
     <MediaDetailModal
       v-if="selectedMedia"
@@ -718,6 +693,18 @@ function onDetailRemove(item: MediaItem) {
       @close="selectedMedia = null"
       @action="onDetailAction"
       @remove="onDetailRemove"
+    />
+
+    <!-- Live Movie Night Modal -->
+    <MovieNightModal
+      v-if="showMovieNight && activeProfile?.type === 'shared'"
+      :profile="activeProfile"
+      :members="members"
+      :current-user-id="currentUserId"
+      :match-entries="matches"
+      :initial-session="movieNightInitial"
+      @close="showMovieNight = false"
+      @session-changed="onMovieNightSessionChanged"
     />
   </div>
 </template>

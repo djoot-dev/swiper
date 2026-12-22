@@ -129,3 +129,37 @@ export interface MatchAlert {
   profileName: string
   partnerNames: string[]
 }
+
+export type MovieNightMode = 'runoff' | 'discovery'
+export type MovieNightStatus = 'lobby' | 'active' | 'finished' | 'cancelled'
+export type MovieNightVoteValue = 'yes' | 'no' | 'maybe'
+export type MovieNightPool = 'watch_together' | 'all'
+
+export interface MovieNightFilters {
+  pool: MovieNightPool
+  mediaType: MediaFilter
+  maxRuntime: number | null
+  deckSize: number | null
+}
+
+export interface MovieNightSession {
+  id: string
+  profile_id: string
+  created_by: string
+  mode: MovieNightMode
+  status: MovieNightStatus
+  filters: MovieNightFilters
+  deck: MediaItem[]
+  winner: MediaItem | null
+  created_at: string
+  updated_at: string
+}
+
+export interface MovieNightVote {
+  session_id: string
+  user_id: string
+  media_type: MediaType
+  tmdb_id: number
+  vote: MovieNightVoteValue
+  created_at: string
+}
