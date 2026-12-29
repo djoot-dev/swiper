@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { AnimatePresence } from 'motion-v'
 import {
   User,
   Users,
@@ -15,9 +16,13 @@ import {
   X,
   Share2,
   RefreshCw,
+  Globe,
+  ChevronDown,
 } from 'lucide-vue-next'
 import type { Profile, ProfileMember, SwipeRecord, TasteWeights } from '../types'
 import { getTasteSummary } from '../lib/recommender'
+import { getRegionName, regionCodeToFlag } from '../lib/region'
+import RegionPickerModal from './RegionPickerModal.vue'
 import {
   APP_BUILD_TIME,
   APP_FULL_VERSION_TEXT,
@@ -36,6 +41,10 @@ const props = defineProps<{
   savingDisplayName?: boolean
   displayNameError?: string | null
   displayNameSavedAt?: number
+  region?: string | null
+  detectedRegion?: string
+  savingRegion?: boolean
+  regionSavedAt?: number
   currentUserId: string
   activeWeights: TasteWeights | null
   allSwipes: SwipeRecord[]
@@ -46,6 +55,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'select', profileId: string): void
   (e: 'updateDisplayName', name: string): void
+  (e: 'updateRegion', region: string | null): void
   (e: 'createShared', name: string): Promise<void>
   (e: 'joinShared', code: string): Promise<void>
   (e: 'renameShared', profileId: string, name: string): Promise<void>
@@ -59,6 +69,20 @@ const emit = defineEmits<{
 const editingName = ref(false)
 const nameInput = ref('')
 const nameSavedFlash = ref(false)
+const regionSavedFlash = ref(false)
+const showRegionPicker = ref(false)
+
+const effectiveRegionCode = computed(
+  () => props.region ?? props.detectedRegion ?? 'US'
+)
+const regionTriggerLabel = computed(() =>
+  props.region
+    ? getRegionName(props.region)
+    : `Auto (${props.detectedRegion || 'US'})`
+)
+const regionTriggerFlag = computed(() =>
+  regionCodeToFlag(effectiveRegionCode.value)
+)
 
 watch(
   () => props.displayNameSavedAt,
@@ -71,6 +95,22 @@ watch(
     }, 2000)
   }
 )
+
+watch(
+  () => props.regionSavedAt,
+  (ts) => {
+    if (!ts) return
+    regionSavedFlash.value = true
+    setTimeout(() => {
+      regionSavedFlash.value = false
+    }, 2000)
+  }
+)
+
+function handleSelectRegion(code: string | null) {
+  showRegionPicker.value = false
+  emit('updateRegion', code)
+}
 
 function startEditName() {
   nameInput.value = props.displayName || ''
@@ -806,7 +846,58 @@ async function copyCode(code: string) {
           {{ displayNameError }}
         </p>
       </form>
+
+      <div class="flex items-center justify-between gap-3 border-t border-white/10 pt-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <Globe class="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <span class="truncate text-xs font-semibold text-zinc-200">
+              Streaming region
+            </span>
+            <Loader2
+              v-if="savingRegion"
+              class="h-3 w-3 shrink-0 animate-spin text-amber-400"
+            />
+            <span
+              v-else-if="regionSavedFlash"
+              class="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-emerald-400"
+            >
+              <Check class="h-3 w-3" />
+              Saved
+            </span>
+          </div>
+          <p class="mt-0.5 truncate pl-5 text-[11px] text-zinc-400">
+            Where to Watch &amp; streaming filters
+          </p>
+        </div>
+
+        <button
+          type="button"
+          :disabled="savingRegion"
+          class="inline-flex max-w-[175px] shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-950/80 px-2.5 py-1.5 text-xs font-medium text-white transition hover:border-white/20 hover:bg-zinc-900 active:scale-95 disabled:opacity-60"
+          aria-label="Choose streaming region"
+          @click="showRegionPicker = true"
+        >
+          <span v-if="regionTriggerFlag" class="shrink-0 text-sm leading-none">{{
+            regionTriggerFlag
+          }}</span>
+          <span class="truncate">{{ regionTriggerLabel }}</span>
+          <ChevronDown class="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+        </button>
+      </div>
     </section>
+
+    <Teleport to="body">
+      <AnimatePresence>
+        <RegionPickerModal
+          v-if="showRegionPicker"
+          :selected-region="region ?? null"
+          :detected-region="detectedRegion || 'US'"
+          @close="showRegionPicker = false"
+          @select="handleSelectRegion"
+        />
+      </AnimatePresence>
+    </Teleport>
 
     <!-- Version & Build Footer -->
     <div class="flex flex-col items-center gap-2 pt-1 pb-2 text-center">

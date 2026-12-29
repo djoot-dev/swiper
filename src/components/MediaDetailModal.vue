@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next'
 import type { MediaDetails, MediaItem, SwipeAction } from '../types'
 import { fetchMediaDetails, posterUrl, providerLogoUrl } from '../lib/tmdb'
+import { effectiveRegion } from '../lib/region'
 import TrailerPlayerModal from './TrailerPlayerModal.vue'
 
 const props = defineProps<{
@@ -94,13 +95,17 @@ onMounted(() => window.addEventListener('keydown', onKeyDown))
 onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
 watch(
-  () => `${props.item.media_type}:${props.item.tmdb_id}`,
+  () => `${props.item.media_type}:${props.item.tmdb_id}:${effectiveRegion.value}`,
   async () => {
     details.value = null
     if (props.item.source === 'mock') return
     loadingDetails.value = true
     try {
-      details.value = await fetchMediaDetails(props.item.media_type, props.item.tmdb_id)
+      details.value = await fetchMediaDetails(
+        props.item.media_type,
+        props.item.tmdb_id,
+        effectiveRegion.value
+      )
     } finally {
       loadingDetails.value = false
     }
@@ -352,7 +357,7 @@ function choose(action: SwipeAction) {
         <div v-else-if="hasAnyProvider" class="space-y-2 rounded-2xl border border-white/10 bg-zinc-950/50 p-3">
           <div class="flex items-center justify-between">
             <p class="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              Where to Watch
+              Where to Watch · {{ effectiveRegion }}
             </p>
             <a
               v-if="details?.providers?.link"

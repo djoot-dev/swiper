@@ -18,6 +18,13 @@ import {
   updateBannerVisible,
 } from './lib/pwa'
 import {
+  detectBrowserRegion,
+  getRegionLabel,
+  preferredRegion,
+  setPreferredRegion,
+  syncRegionFromUserMetadata,
+} from './lib/region'
+import {
   applySwipeToWeights,
   emptyWeights,
   normalizeDiscoveryFilters,
@@ -125,6 +132,10 @@ const currentDisplayName = computed(
 const savingDisplayName = ref(false)
 const displayNameError = ref<string | null>(null)
 const displayNameSavedAt = ref(0)
+
+const detectedRegion = detectBrowserRegion()
+const savingRegion = ref(false)
+const regionSavedAt = ref(0)
 
 const activeProfile = computed(
   () => profiles.value.find((p) => p.id === activeProfileId.value) ?? null
@@ -933,6 +944,41 @@ async function handleUpdateDisplayName(name: string) {
   }
 }
 
+async function handleUpdateRegion(nextRegion: string | null) {
+  const normalized = setPreferredRegion(nextRegion)
+  const label = normalized
+    ? getRegionLabel(normalized)
+    : `Auto (${detectedRegion})`
+  savingRegion.value = true
+  try {
+    const { error } = await supabase.auth.updateUser({
+      data: { region: normalized },
+    })
+    if (error) {
+      showToast(`Saved locally, but couldn't sync region: ${error.message}`, 'err')
+    } else {
+      regionSavedAt.value = Date.now()
+      showToast(`Streaming region set to ${label}`, 'ok')
+    }
+  } catch (e) {
+    showToast(
+      e instanceof Error
+        ? `Saved locally, but couldn't sync region: ${e.message}`
+        : "Saved locally, but couldn't sync region.",
+      'err'
+    )
+  } finally {
+    savingRegion.value = false
+  }
+
+  if ((discoveryFilters.value.watchProviders?.length ?? 0) > 0) {
+    await decks.reloadForFilters()
+    if (decks.forYouLoadedForProfile.value === activeProfileId.value) {
+      void decks.fetchForYouPool(true)
+    }
+  }
+}
+
 async function handleCreateShared(name: string) {
   const { data, error } = await supabase.rpc('create_shared_profile', {
     p_name: name,
@@ -1100,10 +1146,14 @@ onMounted(async () => {
 
   const { data } = await supabase.auth.getSession()
   session.value = data.session
+  syncRegionFromUserMetadata(data.session?.user.user_metadata)
   authReady.value = true
 
   supabase.auth.onAuthStateChange((event, nextSession) => {
     session.value = nextSession
+    if (nextSession) {
+      syncRegionFromUserMetadata(nextSession.user.user_metadata)
+    }
     if (event === 'PASSWORD_RECOVERY') {
       showPasswordReset.value = true
     }
@@ -1221,6 +1271,10 @@ onUnmounted(() => {
         :saving-display-name="savingDisplayName"
         :display-name-error="displayNameError"
         :display-name-saved-at="displayNameSavedAt"
+        :region="preferredRegion"
+        :detected-region="detectedRegion"
+        :saving-region="savingRegion"
+        :region-saved-at="regionSavedAt"
         :current-user-id="currentUserId"
         :active-weights="myWeights"
         :all-swipes="allSwipes"
@@ -1228,6 +1282,7 @@ onUnmounted(() => {
         :loading="isProfileLoading"
         @select="selectProfile"
         @update-display-name="handleUpdateDisplayName"
+        @update-region="handleUpdateRegion"
         @create-shared="handleCreateShared"
         @join-shared="handleJoinShared"
         @rename-shared="handleRenameShared"

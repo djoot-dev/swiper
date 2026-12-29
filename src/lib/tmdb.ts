@@ -6,6 +6,7 @@ import type {
   MediaType,
 } from '../types'
 import { supabase } from './supabase'
+import { getEffectiveRegion } from './region'
 import {
   toApiDiscoverFilters as buildApiDiscoverFilters,
   type ApiDiscoverFilters,
@@ -77,19 +78,11 @@ export interface EnrichedMetadata {
 }
 
 export function detectUserRegion(): string {
-  try {
-    const lang = typeof navigator !== 'undefined' ? navigator.language || '' : ''
-    const parts = lang.split(/[-_]/)
-    const region = parts[1]?.toUpperCase()
-    if (region && /^[A-Z]{2}$/.test(region)) return region
-  } catch {
-    // ignore
-  }
-  return 'US'
+  return getEffectiveRegion()
 }
 
 export function toApiDiscoverFilters(filters?: DiscoveryFilters): ApiDiscoverFilters | undefined {
-  return buildApiDiscoverFilters(filters, detectUserRegion())
+  return buildApiDiscoverFilters(filters, getEffectiveRegion())
 }
 
 export async function fetchMediaCatalog(
@@ -267,7 +260,7 @@ const detailsCache = new Map<string, MediaDetails>()
 export async function fetchMediaDetails(
   mediaType: MediaType,
   tmdbId: number,
-  region = detectUserRegion()
+  region = getEffectiveRegion()
 ): Promise<MediaDetails | null> {
   const key = `${mediaType}:${tmdbId}:${region}`
   const cached = detailsCache.get(key)
