@@ -8,6 +8,7 @@
     "build": "vite build",
     "typecheck": "vue-tsc --noEmit",
     "test": "bun test",
+    "eval": "bun run scripts/eval-recommender.ts",
     "preview": "vite preview"
   },
   "dependencies": {

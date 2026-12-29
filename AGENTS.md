@@ -18,12 +18,13 @@ Project guide and conventions for AI coding agents working in **Swiper**.
 bun install           # Install dependencies
 bun run dev           # Start Vite dev server
 bun test              # Run unit tests (src/lib/recommender.test.ts)
+bun run eval          # Run offline temporal replay benchmark (optional: <swipes.json> [--shared] [--json])
 bun run typecheck     # Run vue-tsc --noEmit
 bun run build         # Production build (Vite 8 / Rolldown)
 bun run preview       # Preview production build
 ```
 
-Always run `bun test && bun run typecheck && bun run build` before committing changes.
+Always run `bun test && bun run typecheck && bun run build` before committing changes. Every change to the recommendation engine (`src/lib/recommender.ts`, `supabase/functions/tmdb-proxy/index.ts`, or recommendation inputs) must also run `bun run eval` before and after to verify ROC-AUC / NDCG@10 / P@10 / MAP improvements with no regressions.
 
 ## Key Constraints & Gotchas
 
@@ -34,6 +35,7 @@ Always run `bun test && bun run typecheck && bun run build` before committing ch
 - **TMDB `/discover` language filter:** TMDB has no `without_original_language` param. For `non-en` filtering, `tmdb-proxy` uses a pipe-separated `with_original_language` list of major non-English languages and `matchesDiscoveryFilters` filters client-side.
 - **Edge Function sync:** Pushes to `main` touching `supabase/functions/**` auto-deploy `tmdb-proxy` to Supabase project `nmfuyldsocydurfqxina` (keeping `verify_jwt: true`) via `.github/workflows/deploy-supabase-functions.yml` (requires the `SUPABASE_ACCESS_TOKEN` GitHub secret). If deploying manually via MCP, keep `verify_jwt: true`.
 - **Migrations:** Schema, RLS policies, indexes, and RPCs are version-controlled under `supabase/migrations/`.
+- **Recommendation evaluation gate:** Every change to the recommendation engine (scoring, affinity, decay, diversity, blending, or retrieval) must be evaluated with `bun run eval` (comparing before/after ROC-AUC, NDCG@10, P@10, and MAP across the synthetic benchmark suite—and real exported swipe JSON when available) in addition to `bun test && bun run typecheck && bun run build`.
 
 ## Architecture
 
@@ -70,6 +72,8 @@ Always run `bun test && bun run typecheck && bun run build` before committing ch
 - `src/App.vue` — App shell, auth gate, Live-Lens data loading, pagination, Realtime matches, undo/rollback + toasts, `?join=` deep link, password recovery, onboarding
 - `src/lib/recommender.ts` — Bayesian affinity, shared-space blending, consensus seeding, `getTasteSummary`, `matchesDiscoveryFilters`, deck ranking
 - `src/lib/recommender.test.ts` — Unit tests run with `bun test`
+- `src/lib/recommenderEval.ts` — Offline temporal replay metrics, causal holdout evaluator, and deterministic 5-persona benchmark suite
+- `scripts/eval-recommender.ts` — CLI scoreboard invoked by `bun run eval`
 - `src/lib/tmdb.ts` — Client wrapper for `tmdb-proxy` (discover, for_you, search, details with session cache, enrich) + mock fallback
 - `src/components/SwipeCard.vue` / `SwipeDeck.vue` — `motion-v` drag/spring card stack and detail drawer (with lazy trailer/streaming load)
 - `src/components/MediaDetailModal.vue` — Reusable detail sheet (trailer, IMDb/TMDB links, streaming providers, writers, studios, cast, 1-tap actions)
