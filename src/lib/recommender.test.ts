@@ -4,11 +4,13 @@ import {
   buildRankedDeck,
   emptyWeights,
   getDislikedGenres,
+  getEffectiveRating,
   getTasteSummary,
   getTopAffinityGenres,
   getTopSeedSwipes,
   hasActiveDiscoveryFilters,
   matchesDiscoveryFilters,
+  matchesGenreAlias,
   normalizeDiscoveryFilters,
   rebuildWeightsFromSwipes,
   toApiDiscoverFilters,
@@ -334,7 +336,7 @@ describe('buildRankedDeck', () => {
     expect(actionDeck[0]?.reason).toBe('Boosted: Action')
   })
 
-  test('getDislikedGenres protects genre aliases when boosted', () => {
+  test('getDislikedGenres canonicalizes Science Fiction and protects genre aliases when boosted', () => {
     const likes = Array.from({ length: 6 }, (_, i) =>
       makeSwipe(
         'u1',
@@ -350,7 +352,185 @@ describe('buildRankedDeck', () => {
       )
     )
     const swipes = [...likes, ...dislikes]
-    expect(getDislikedGenres(swipes, [], 3)).toContain('Science Fiction')
-    expect(getDislikedGenres(swipes, ['Sci-Fi'], 3)).not.toContain('Science Fiction')
+    expect(getDislikedGenres(swipes, [], 3)).toContain('Sci-Fi')
+    expect(getDislikedGenres(swipes, ['Sci-Fi'], 3)).not.toContain('Sci-Fi')
+    expect(getDislikedGenres(swipes, ['Science Fiction'], 3)).not.toContain('Sci-Fi')
+  })
+
+  test('penalizes partner dislikes, optionally excludes them, and prioritizes watchlist over like', () => {
+    const watchlistPick = makeItem({ tmdb_id: 401, title: 'Watch Together', genres: ['Drama'], vote_average: 7.2 })
+    const likedPick = makeItem({ tmdb_id: 402, title: 'Partner Liked', genres: ['Drama'], vote_average: 7.2 })
+    const neutralPick = makeItem({ tmdb_id: 403, title: 'Neutral', genres: ['Drama'], vote_average: 7.2 })
+    const partnerDisliked = makeItem({ tmdb_id: 404, title: 'Partner Nope', genres: ['Drama'], vote_average: 7.5 })
+    const mixedPartner = makeItem({ tmdb_id: 405, title: 'Split Opinion', genres: ['Drama'], vote_average: 7.5 })
+
+    const discoverDeck = buildRankedDeck({
+      catalog: [partnerDisliked, likedPick, neutralPick, watchlistPick, mixedPartner],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map([
+        ['movie:401', 1],
+        ['movie:402', 1],
+        ['movie:405', 1],
+      ]),
+      partnerWatchlistKeys: new Map([['movie:401', 1]]),
+      partnerDislikedKeys: new Map([
+        ['movie:404', 1],
+        ['movie:405', 1],
+      ]),
+      memberWeights: [],
+      isShared: true,
+      includeExplore: true,
+    })
+
+    expect(discoverDeck[0]?.tmdb_id).toBe(401)
+    expect(discoverDeck[0]?.reason).toBe('Partner wants to watch')
+    expect(discoverDeck[1]?.tmdb_id).toBe(402)
+    expect(discoverDeck[1]?.reason).toBe('Partner liked this')
+    expect(discoverDeck[discoverDeck.length - 1]?.tmdb_id).toBe(404)
+    const mixed = discoverDeck.find((i) => i.tmdb_id === 405)
+    expect(mixed?.matchPartnerCount).toBe(0)
+    expect(mixed?.reason).not.toBe('Partner liked this')
+    const disliked = discoverDeck.find((i) => i.tmdb_id === 404)
+    expect(disliked?.isExplore).toBeFalsy()
+
+    const forYouDeck = buildRankedDeck({
+      catalog: [partnerDisliked, likedPick, neutralPick, mixedPartner],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map([
+        ['movie:402', 1],
+        ['movie:405', 1],
+      ]),
+      partnerDislikedKeys: new Map([
+        ['movie:404', 1],
+        ['movie:405', 1],
+      ]),
+      excludePartnerDisliked: true,
+      memberWeights: [],
+      isShared: true,
+      includeExplore: false,
+    })
+
+    expect(forYouDeck.some((i) => i.tmdb_id === 404)).toBe(false)
+    expect(forYouDeck.some((i) => i.tmdb_id === 405)).toBe(true)
+    expect(forYouDeck.find((i) => i.tmdb_id === 405)!.score).toBeLessThan(
+      forYouDeck.find((i) => i.tmdb_id === 402)!.score
+    )
+  })
+
+  test('bridges cross-media genre aliases during affinity scoring and matchesGenreAlias', () => {
+    expect(matchesGenreAlias(['Sci-Fi & Fantasy', 'Mystery'], 'Sci-Fi')).toBe(true)
+    expect(matchesGenreAlias(['Romance', 'Comedy'], 'Rom-Com')).toBe(true)
+    expect(matchesGenreAlias(['Romance', 'Drama'], 'Rom-Com')).toBe(false)
+
+    const sciFiMovieLikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe('u1', makeItem({ tmdb_id: 500 + i, title: `SF Movie ${i}`, genres: ['Sci-Fi'] }), 'like')
+    )
+    const actionMovieLikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe('u1', makeItem({ tmdb_id: 520 + i, title: `Action Movie ${i}`, genres: ['Action'] }), 'like')
+    )
+    const horrorDislikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe('u1', makeItem({ tmdb_id: 540 + i, title: `Horror ${i}`, genres: ['Horror'] }), 'dislike')
+    )
+
+    const sciFiTv = makeItem({ tmdb_id: 601, media_type: 'tv', title: 'Dark', genres: ['Sci-Fi & Fantasy'] })
+    const actionTv = makeItem({ tmdb_id: 602, media_type: 'tv', title: 'Andor', genres: ['Action & Adventure'] })
+    const horrorTv = makeItem({ tmdb_id: 603, media_type: 'tv', title: 'Spooky', genres: ['Horror'] })
+
+    const likedDeck = buildRankedDeck({
+      catalog: [horrorTv, sciFiTv, actionTv],
+      filter: 'tv',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: [...sciFiMovieLikes, ...actionMovieLikes, ...horrorDislikes],
+      includeExplore: false,
+    })
+
+    expect(likedDeck.map((i) => i.tmdb_id).slice(0, 2).sort()).toEqual([601, 602])
+    expect(likedDeck[2]?.tmdb_id).toBe(603)
+
+    const sciFiMovieDislikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe('u1', makeItem({ tmdb_id: 650 + i, title: `Bad SF ${i}`, genres: ['Sci-Fi'] }), 'dislike')
+    )
+    const comedyMovieLikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe('u1', makeItem({ tmdb_id: 670 + i, title: `Good Comedy ${i}`, genres: ['Comedy'] }), 'like')
+    )
+    const comedyTv = makeItem({ tmdb_id: 690, media_type: 'tv', title: 'Sitcom', genres: ['Comedy'] })
+    const dislikedBridgeDeck = buildRankedDeck({
+      catalog: [sciFiTv, comedyTv],
+      filter: 'tv',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: [...sciFiMovieDislikes, ...comedyMovieLikes],
+      includeExplore: false,
+    })
+    expect(dislikedBridgeDeck[0]?.tmdb_id).toBe(690)
+    expect(dislikedBridgeDeck[1]?.tmdb_id).toBe(601)
+  })
+
+  test('applies Bayesian rating smoothing to cold-start and wildcard ranking', () => {
+    const lowVoteOutlier = makeItem({
+      tmdb_id: 701,
+      title: 'Obscure 9.8',
+      genres: ['Drama'],
+      vote_average: 9.8,
+      vote_count: 3,
+      popularity: 15,
+    })
+    const acclaimedClassic = makeItem({
+      tmdb_id: 702,
+      title: 'Acclaimed Film',
+      genres: ['Drama'],
+      vote_average: 8.3,
+      vote_count: 5000,
+      popularity: 120,
+    })
+    const hypeFlop = makeItem({
+      tmdb_id: 703,
+      title: 'Overhyped Flop',
+      genres: ['Drama'],
+      vote_average: 5.0,
+      vote_count: 1500,
+      popularity: 3000,
+    })
+
+    expect(getEffectiveRating(lowVoteOutlier)).toBeCloseTo((9.8 * 3 + 6.4 * 400) / 403, 5)
+    expect(getEffectiveRating(acclaimedClassic)).toBeGreaterThan(8.1)
+
+    const coldDeck = buildRankedDeck({
+      catalog: [hypeFlop, acclaimedClassic, lowVoteOutlier],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      includeExplore: false,
+    })
+    expect(coldDeck[0]?.tmdb_id).toBe(702)
+    expect(coldDeck.findIndex((i) => i.tmdb_id === 703)).toBeGreaterThan(0)
+
+    const swipes = [makeSwipe('u1', makeItem({ tmdb_id: 799, title: 'Seed', genres: ['Comedy'] }), 'like')]
+    const wildcardDeck = buildRankedDeck({
+      catalog: [
+        makeItem({ tmdb_id: 710, title: 'C1', genres: ['Comedy'], vote_average: 7.4, vote_count: 2000, consensus_count: 2 }),
+        makeItem({ tmdb_id: 711, title: 'C2', genres: ['Comedy'], vote_average: 7.3, vote_count: 2000, consensus_count: 2 }),
+        lowVoteOutlier,
+        acclaimedClassic,
+      ],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: swipes,
+      includeExplore: true,
+    })
+    expect(wildcardDeck[2]?.isExplore).toBe(true)
+    expect(wildcardDeck[2]?.tmdb_id).toBe(702)
   })
 })

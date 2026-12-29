@@ -39,15 +39,64 @@ const MOVIE_GENRE_TO_ID: Record<string, number> = {
   Action: 28, Adventure: 12, Animation: 16, Comedy: 35, Crime: 80,
   Documentary: 99, Drama: 18, Family: 10751, Fantasy: 14, History: 36,
   Horror: 27, Music: 10402, Mystery: 9648, Romance: 10749, "Sci-Fi": 878,
-  Thriller: 53, War: 10752, Western: 37,
+  "Science Fiction": 878, Thriller: 53, War: 10752, Western: 37,
 };
 
 const TV_GENRE_TO_ID: Record<string, number> = {
   Action: 10759, Adventure: 10759, "Action & Adventure": 10759, Animation: 16,
   Comedy: 35, Crime: 80, Documentary: 99, Drama: 18, Family: 10751,
-  Fantasy: 10765, "Sci-Fi": 10765, "Sci-Fi & Fantasy": 10765, Mystery: 9648,
+  Fantasy: 10765, "Sci-Fi": 10765, "Science Fiction": 10765, "Sci-Fi & Fantasy": 10765, Mystery: 9648,
   Romance: 35, "Rom-Com": 35, War: 10768, "War & Politics": 10768, Western: 37,
 };
+
+const RATING_PRIOR = 6.4;
+const RATING_SMOOTHING = 400;
+
+function getEffectiveRating(voteAverage: number, voteCount: number | null | undefined): number {
+  const vc = typeof voteCount === "number" && Number.isFinite(voteCount) && voteCount >= 0
+    ? voteCount
+    : null;
+  return vc !== null
+    ? (voteAverage * vc + RATING_PRIOR * RATING_SMOOTHING) / (vc + RATING_SMOOTHING)
+    : voteAverage;
+}
+
+const PROXY_GENRE_ALIASES: Record<string, string[]> = {
+  "sci-fi": ["sci-fi", "science fiction", "sci-fi & fantasy"],
+  "science fiction": ["sci-fi", "science fiction", "sci-fi & fantasy"],
+  "sci-fi & fantasy": ["sci-fi", "science fiction", "fantasy", "sci-fi & fantasy"],
+  fantasy: ["fantasy", "sci-fi & fantasy"],
+  action: ["action", "action & adventure"],
+  adventure: ["adventure", "action & adventure"],
+  "action & adventure": ["action", "adventure", "action & adventure"],
+  war: ["war", "war & politics"],
+  "war & politics": ["war", "war & politics"],
+};
+
+function expandGenreAliases(genres: string[]): Set<string> {
+  const expanded = new Set<string>();
+  for (const raw of genres) {
+    const lower = raw.trim().toLowerCase();
+    if (!lower) continue;
+    expanded.add(lower);
+    if (lower === "rom-com") {
+      expanded.add("romance");
+      expanded.add("comedy");
+      continue;
+    }
+    const aliases = PROXY_GENRE_ALIASES[lower];
+    if (aliases) {
+      for (const a of aliases) expanded.add(a);
+    }
+  }
+  return expanded;
+}
+
+function hasExcludedGenre(item: NormalizedItem, excludeGenres: string[]): boolean {
+  if (excludeGenres.length === 0 || item.genres.length === 0) return false;
+  const excludedSet = expandGenreAliases(excludeGenres);
+  return item.genres.some((g) => excludedSet.has(g.trim().toLowerCase()));
+}
 
 // Rotated across pages so cold-start decks stay diverse (rom-coms, comedy, horror, docs, etc.)
 const DIVERSE_MOVIE_BUCKETS = [
@@ -943,6 +992,37 @@ function applyDiscoverFilters(
   }
 }
 
+function matchesServerDiscoverFilters(item: NormalizedItem, filters?: DiscoverFilters): boolean {
+  if (!filters) return true;
+  if (filters.minYear && item.release_year < filters.minYear) return false;
+  if (filters.maxYear && item.release_year > filters.maxYear) return false;
+  if (filters.minRuntime && item.runtime && item.runtime > 0 && item.runtime < filters.minRuntime) {
+    return false;
+  }
+  if (filters.maxRuntime && item.runtime && item.runtime > 0 && item.runtime > filters.maxRuntime) {
+    return false;
+  }
+  const langs = filters.languages && filters.languages.length > 0
+    ? filters.languages
+    : filters.language
+      ? [filters.language]
+      : [];
+  if (langs.length > 0) {
+    const hasEn = langs.includes("en");
+    const hasNonEn = langs.includes("non-en");
+    if (!(hasEn && hasNonEn)) {
+      const itemLang = (item.original_language || "").toLowerCase();
+      if (
+        itemLang &&
+        !langs.some((lang) => (lang === "non-en" ? itemLang !== "en" : itemLang === lang))
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 async function fetchMediaDetailsFromTmdb(
   admin: SupabaseClient | null,
   mediaType: "movie" | "tv",
@@ -1258,12 +1338,17 @@ async function fetchPool(
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
   const boostedIds = mapGenreIds(mediaType, boostedGenres);
   const hasExplicitBoost = boostedGenres.length > 0 && boostedIds.length > 0;
-  const excludedIds = mapGenreIds(mediaType, excludeGenres)
+  const protectedGenres = expandGenreAliases([...genres, ...boostedGenres]);
+  const effectiveExcludeGenres = excludeGenres.filter(
+    (g) => !protectedGenres.has(g.trim().toLowerCase())
+  );
+  const excludedIds = mapGenreIds(mediaType, effectiveExcludeGenres)
     .filter((id) => !mappedIds.includes(id) && !boostedIds.includes(id))
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
+  const hasWatchProviders = Boolean(filters?.watchProviders?.length);
   const hasStrictFilters = Boolean(
-    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || filters?.watchProviders?.length
+    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || hasWatchProviders
   );
 
   const basePopularParams: Record<string, string> = {
@@ -1370,7 +1455,7 @@ async function fetchPool(
   }
 
   // Rotate through up to 2 seeds per page call for stronger personalization in Discover
-  if (seedIds.length > 0 && !filters?.watchProviders?.length) {
+  if (seedIds.length > 0 && !hasWatchProviders) {
     const seedIndices = [
       (page - 1) % seedIds.length,
       ...(seedIds.length > 1 ? [(page + 2) % seedIds.length] : []),
@@ -1387,7 +1472,7 @@ async function fetchPool(
   }
 
   const semanticPromise =
-    admin && page <= 3
+    admin && page <= 3 && !hasWatchProviders
       ? fetchConsensusSemanticRows(admin, mediaType, memberSeedGroups, seedIds, excludeKeySet, 30)
       : Promise.resolve([]);
 
@@ -1405,7 +1490,11 @@ async function fetchPool(
         continue;
       }
       const norm = normalize(mediaType, raw);
-      if (fromSeed) norm.consensus_count = 1;
+      if (fromSeed) {
+        if (!matchesServerDiscoverFilters(norm, filters)) continue;
+        if (hasExcludedGenre(norm, effectiveExcludeGenres)) continue;
+        norm.consensus_count = 1;
+      }
       byId.set(id, norm);
     }
   }
@@ -1414,13 +1503,16 @@ async function fetchPool(
     const id = Number(raw.tmdb_id);
     if (!id || !raw.poster_path) continue;
     if (excludeKeySet.has(`${mediaType}:${id}`)) continue;
+    const norm = rowToNormalized(raw);
+    if (!matchesServerDiscoverFilters(norm, filters)) continue;
+    if (hasExcludedGenre(norm, effectiveExcludeGenres)) continue;
     const sim = typeof raw.semantic_score === "number" ? Number(raw.semantic_score.toFixed(4)) : 0;
     const existing = byId.get(id);
     if (existing) {
       existing.semantic_score = Math.max(existing.semantic_score ?? 0, sim);
     } else {
       byId.set(id, {
-        ...rowToNormalized(raw),
+        ...norm,
         semantic_score: sim,
       });
     }
@@ -1452,15 +1544,22 @@ async function fetchForYouPool(
 ) {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
-  const excludedIds = mapGenreIds(mediaType, excludeGenres)
+  const protectedGenres = expandGenreAliases(genres);
+  const effectiveExcludeGenres = excludeGenres.filter(
+    (g) => !protectedGenres.has(g.trim().toLowerCase())
+  );
+  const excludedIds = mapGenreIds(mediaType, effectiveExcludeGenres)
     .filter((id) => !mappedIds.includes(id))
     .slice(0, 4);
   const withoutGenresParam = excludedIds.length > 0 ? excludedIds.join(",") : undefined;
+  const hasWatchProviders = Boolean(filters?.watchProviders?.length);
   const hasStrictFilters = Boolean(
-    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || filters?.watchProviders?.length
+    filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || hasWatchProviders
   );
 
-  const limitedSeeds = seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 10);
+  const limitedSeeds = hasWatchProviders
+    ? []
+    : seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 10);
   const nowMs = Date.now();
   const nowIso = new Date().toISOString();
 
@@ -1544,7 +1643,7 @@ async function fetchForYouPool(
   }
 
   const semanticPromise =
-    admin && page === 1
+    admin && page === 1 && !hasWatchProviders
       ? fetchConsensusSemanticRows(
           admin,
           mediaType,
@@ -1692,9 +1791,20 @@ async function fetchForYouPool(
   }
 
   const top = [...byId.values()]
+    .filter(
+      (item) =>
+        matchesServerDiscoverFilters(item, filters) &&
+        !hasExcludedGenre(item, effectiveExcludeGenres)
+    )
     .sort((a, b) => {
-      const aScore = a.consensus_count * 10 + (a.semantic_score ?? 0) * 12 + a.vote_average * 1.5;
-      const bScore = b.consensus_count * 10 + (b.semantic_score ?? 0) * 12 + b.vote_average * 1.5;
+      const aScore =
+        a.consensus_count * 10 +
+        (a.semantic_score ?? 0) * 12 +
+        getEffectiveRating(a.vote_average, a.vote_count) * 1.5;
+      const bScore =
+        b.consensus_count * 10 +
+        (b.semantic_score ?? 0) * 12 +
+        getEffectiveRating(b.vote_average, b.vote_count) * 1.5;
       return bScore - aScore;
     })
     .slice(0, 70);

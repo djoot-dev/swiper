@@ -20,7 +20,7 @@ import type {
   TasteWeights,
 } from '../types'
 import { posterUrl } from '../lib/tmdb'
-import { getTopAffinityGenres } from '../lib/recommender'
+import { getEffectiveRating, getTopAffinityGenres, matchesGenreAlias } from '../lib/recommender'
 import MediaDetailModal from './MediaDetailModal.vue'
 
 const UNLOCK_THRESHOLD = 20
@@ -94,9 +94,10 @@ const wildcardPicks = computed(() => {
     .filter(
       (i) =>
         !usedIds.has(`${i.media_type}:${i.tmdb_id}`) &&
-        (i.vote_average ?? 0) >= 7.2
+        getEffectiveRating(i) >= 7.0 &&
+        i.score >= -0.3
     )
-    .sort((a, b) => (b.vote_average ?? 0) - (a.vote_average ?? 0))
+    .sort((a, b) => getEffectiveRating(b) - getEffectiveRating(a) || b.score - a.score)
     .slice(0, 10)
 })
 
@@ -114,7 +115,7 @@ const genreShelves = computed(() => {
       const items = props.deck
         .filter(
           (item) =>
-            item.genres.includes(genre) &&
+            matchesGenreAlias(item.genres, genre) &&
             !usedIds.has(`${item.media_type}:${item.tmdb_id}`)
         )
         .slice(0, 10)

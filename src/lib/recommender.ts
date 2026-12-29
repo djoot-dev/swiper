@@ -19,6 +19,20 @@ const ACTION_WEIGHT: Record<SwipeAction, number> = {
 
 const DECAY_HALF_LIFE_DAYS = 120
 const DECAY_FLOOR = 0.45
+const RATING_PRIOR = 6.4
+const RATING_SMOOTHING = 400
+
+export function getEffectiveRating(
+  item: Pick<MediaItem, 'vote_average' | 'vote_count'>
+): number {
+  const vc =
+    typeof item.vote_count === 'number' && item.vote_count >= 0
+      ? item.vote_count
+      : null
+  return vc !== null
+    ? (item.vote_average * vc + RATING_PRIOR * RATING_SMOOTHING) / (vc + RATING_SMOOTHING)
+    : item.vote_average
+}
 
 interface TraitStats {
   pos: number
@@ -82,7 +96,8 @@ export function applySwipeToWeights(
   const people = { ...(weights.people ?? {}) }
   const languages = { ...(weights.languages ?? {}) }
 
-  for (const g of media.genres) {
+  const canonicalGenres = new Set(media.genres.map(canonicalizeGenre).filter(Boolean))
+  for (const g of canonicalGenres) {
     genres[g] = Number(((genres[g] ?? 0) + delta).toFixed(2))
   }
   for (const k of media.keywords) {
@@ -214,7 +229,8 @@ function buildUserAffinity(
     totalNeg += negAdd
 
     const m = s.media_snapshot
-    for (const g of m.genres ?? []) bumpStat(genres, g, posAdd, negAdd)
+    const canonicalGenres = new Set((m.genres ?? []).map(canonicalizeGenre).filter(Boolean))
+    for (const g of canonicalGenres) bumpStat(genres, g, posAdd, negAdd)
     for (const k of m.keywords ?? []) bumpStat(keywords, k, posAdd, negAdd)
     for (const st of m.studios ?? []) bumpStat(studios, st, posAdd, negAdd)
 
@@ -522,6 +538,65 @@ const GENRE_ALIASES: Record<string, string[]> = {
   'war & politics': ['war', 'war & politics'],
 }
 
+const COMPOUND_GENRE_PARTS: Record<string, string[]> = {
+  'Sci-Fi & Fantasy': ['Sci-Fi', 'Fantasy'],
+  'Action & Adventure': ['Action', 'Adventure'],
+  'War & Politics': ['War'],
+}
+
+const GENRE_TO_COMPOUND: Record<string, string> = {
+  'Sci-Fi': 'Sci-Fi & Fantasy',
+  Fantasy: 'Sci-Fi & Fantasy',
+  Action: 'Action & Adventure',
+  Adventure: 'Action & Adventure',
+  War: 'War & Politics',
+}
+
+export function canonicalizeGenre(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.toLowerCase() === 'science fiction') return 'Sci-Fi'
+  return trimmed
+}
+
+export function matchesGenreAlias(itemGenres: string[], targetGenre: string): boolean {
+  const tLower = targetGenre.trim().toLowerCase()
+  if (!tLower || itemGenres.length === 0) return false
+  const itemLower = new Set(itemGenres.map((g) => g.trim().toLowerCase()))
+  if (tLower === 'rom-com') {
+    return itemLower.has('romance') && itemLower.has('comedy')
+  }
+  const aliases = GENRE_ALIASES[tLower] ?? [tLower]
+  return aliases.some((a) => itemLower.has(a))
+}
+
+function getGenreAffinity(genresMap: Record<string, number>, rawGenre: string): number {
+  const canonical = canonicalizeGenre(rawGenre)
+  const direct = genresMap[canonical]
+
+  let bridged: number | undefined
+  const compoundParts = COMPOUND_GENRE_PARTS[canonical]
+  if (compoundParts) {
+    const present = compoundParts
+      .map((p) => genresMap[p])
+      .filter((v): v is number => v !== undefined)
+    if (present.length > 0) {
+      bridged = (present.reduce((a, b) => a + b, 0) / present.length) * 0.8
+    }
+  } else {
+    const compound = GENRE_TO_COMPOUND[canonical]
+    if (compound && genresMap[compound] !== undefined) {
+      bridged = genresMap[compound] * 0.8
+    }
+  }
+
+  if (direct !== undefined && bridged !== undefined) {
+    return clamp(direct * 0.7 + bridged * 0.3, -1.5, 1.5)
+  }
+  if (direct !== undefined) return direct
+  if (bridged !== undefined) return bridged
+  return 0
+}
+
 function expandGenreAliases(genres: string[]): Set<string> {
   const expanded = new Set<string>()
   for (const raw of genres) {
@@ -815,6 +890,9 @@ export function buildRankedDeck(params: {
   filter: MediaFilter
   mySwipedKeys: Set<string>
   partnerPositiveKeys: Map<string, number>
+  partnerWatchlistKeys?: Map<string, number>
+  partnerDislikedKeys?: Map<string, number>
+  excludePartnerDisliked?: boolean
   memberWeights: TasteWeights[]
   isShared: boolean
   allSwipes?: SwipeRecord[]
@@ -827,6 +905,9 @@ export function buildRankedDeck(params: {
     filter,
     mySwipedKeys,
     partnerPositiveKeys,
+    partnerWatchlistKeys,
+    partnerDislikedKeys,
+    excludePartnerDisliked = false,
     memberWeights,
     isShared,
     allSwipes = [],
@@ -852,23 +933,31 @@ export function buildRankedDeck(params: {
     if (filter !== 'both' && item.media_type !== filter) return false
     if (!matchesDiscoveryFilters(item, filters)) return false
     const key = `${item.media_type}:${item.tmdb_id}`
-    return !mySwipedKeys.has(key)
+    if (mySwipedKeys.has(key)) return false
+    if (
+      isShared &&
+      excludePartnerDisliked &&
+      (partnerDislikedKeys?.get(key) ?? 0) > 0 &&
+      (partnerPositiveKeys.get(key) ?? 0) === 0
+    ) {
+      return false
+    }
+    return true
   })
 
-  const scored: Array<ScoredMediaItem & { genreScore: number; matchesBoost: boolean }> = candidates.map((item) => {
+  const scored: Array<
+    ScoredMediaItem & { genreScore: number; matchesBoost: boolean; partnerDislikes: number }
+  > = candidates.map((item) => {
     const key = `${item.media_type}:${item.tmdb_id}`
     const partnerLikes = partnerPositiveKeys.get(key) ?? 0
+    const partnerWatchlist = Math.min(partnerLikes, partnerWatchlistKeys?.get(key) ?? 0)
+    const partnerLoved = Math.max(0, partnerLikes - partnerWatchlist)
+    const partnerDislikes = partnerDislikedKeys?.get(key) ?? 0
     const consensusCount = item.consensus_count ?? 0
     const recommendedBy = item.recommended_by ?? []
 
     // Quality base with Bayesian vote_count smoothing (falls back cleanly if vote_count is unavailable)
-    const ratingPrior = 6.4
-    const ratingSmoothing = 400
-    const vc = typeof item.vote_count === 'number' && item.vote_count >= 0 ? item.vote_count : null
-    const effectiveRating =
-      vc !== null
-        ? (item.vote_average * vc + ratingPrior * ratingSmoothing) / (vc + ratingSmoothing)
-        : item.vote_average
+    const effectiveRating = getEffectiveRating(item)
     const qualityBase =
       (effectiveRating - 5.5) * 0.45 + Math.log10(Math.max(1, item.popularity)) * 0.2
     let score = qualityBase
@@ -878,7 +967,7 @@ export function buildRankedDeck(params: {
     let genreSum = 0
     let minGenreVal = 0
     for (const g of item.genres) {
-      const val = blended.genres[g] ?? 0
+      const val = getGenreAffinity(blended.genres, g)
       genreSum += val
       if (val < minGenreVal) minGenreVal = val
       if (val > 0.18) matchedGenres.push({ g, val })
@@ -981,9 +1070,14 @@ export function buildRankedDeck(params: {
       score += 5.5
     }
 
-    // 7. Shared space partner bonus
-    if (isShared && partnerLikes > 0) {
-      score += partnerLikes * 3.5
+    // 7. Shared space partner bonus & dislike penalty
+    if (isShared) {
+      if (partnerLikes > 0) {
+        score += partnerWatchlist * 4.0 + partnerLoved * 3.5
+      }
+      if (partnerDislikes > 0) {
+        score -= partnerDislikes * 4.5
+      }
     }
 
     matchedGenres.sort((a, b) => b.val - a.val)
@@ -992,11 +1086,18 @@ export function buildRankedDeck(params: {
     matchedStudios.sort((a, b) => b.val - a.val)
 
     let reason = 'Critically acclaimed pick'
-    if (isShared && partnerLikes > 0) {
-      reason =
-        partnerLikes > 1
-          ? `${partnerLikes} members already liked this`
-          : 'Partner liked this'
+    if (isShared && partnerLikes > 0 && partnerDislikes === 0) {
+      if (partnerLikes > 1) {
+        reason =
+          partnerWatchlist === partnerLikes
+            ? `${partnerWatchlist} members want to watch this`
+            : `${partnerLikes} members already liked this`
+      } else {
+        reason =
+          partnerWatchlist === 1
+            ? 'Partner wants to watch'
+            : 'Partner liked this'
+      }
     } else if (matchesBoost) {
       reason = `Boosted: ${matchedBoosts.slice(0, 2).join(' · ')}`
     } else if (consensusCount >= 2) {
@@ -1035,28 +1136,38 @@ export function buildRankedDeck(params: {
       score,
       match_percent: scoreToMatchPercent(score),
       reason,
-      matchPartnerCount: partnerLikes,
+      matchPartnerCount: isShared && partnerDislikes === 0 ? partnerLikes : 0,
       genreScore: genreAvg,
       matchesBoost,
+      partnerDislikes,
     }
   })
 
-  if (!hasSignals && partnerPositiveKeys.size === 0 && boostedGenres.length === 0) {
+  if (
+    !hasSignals &&
+    partnerPositiveKeys.size === 0 &&
+    (partnerDislikedKeys?.size ?? 0) === 0 &&
+    boostedGenres.length === 0
+  ) {
+    const coldScore = (i: MediaItem) =>
+      (getEffectiveRating(i) - 5.5) * 0.5 + Math.log10(Math.max(1, i.popularity)) * 0.55
     return scored
-      .sort((a, b) => b.popularity + b.vote_average * 3 - (a.popularity + a.vote_average * 3))
-      .map(({ genreScore: _gs, matchesBoost: _mb, ...rest }) => rest)
+      .sort((a, b) => coldScore(b) - coldScore(a))
+      .map(({ genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...rest }) => rest)
   }
 
   const byScore = [...scored].sort((a, b) => b.score - a.score)
 
   if (!includeExplore) {
-    return byScore.map(({ genreScore: _gs, matchesBoost: _mb, ...rest }) => rest)
+    return byScore.map(({ genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...rest }) => rest)
   }
 
-  // Explore/wildcard pool respects negative tastes and active genre boosts
+  // Explore/wildcard pool respects negative tastes, partner dislikes, and active genre boosts
+  const wildcardQuality = (i: MediaItem) =>
+    getEffectiveRating(i) * 10 + Math.log10(Math.max(1, i.popularity)) * 4
   const baseQuality = [...scored]
-    .filter((i) => i.genreScore >= -0.4 && i.score >= -0.5)
-    .sort((a, b) => b.vote_average * 10 + Math.log10(b.popularity + 1) * 5 - (a.vote_average * 10 + Math.log10(a.popularity + 1) * 5))
+    .filter((i) => i.genreScore >= -0.4 && i.score >= -0.5 && (!isShared || i.partnerDislikes === 0))
+    .sort((a, b) => wildcardQuality(b) - wildcardQuality(a))
   const boostedQuality =
     boostedGenres.length > 0 ? baseQuality.filter((i) => i.matchesBoost) : []
   const byQuality =
@@ -1071,7 +1182,7 @@ export function buildRankedDeck(params: {
     const pickExplore = (result.length + 1) % 3 === 0
     if (pickExplore && eIdx < byQuality.length) {
       while (eIdx < byQuality.length) {
-        const { genreScore: _gs, matchesBoost: _mb, ...candidate } = byQuality[eIdx++]
+        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } = byQuality[eIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)
@@ -1092,7 +1203,7 @@ export function buildRankedDeck(params: {
       }
     } else {
       while (sIdx < byScore.length) {
-        const { genreScore: _gs, matchesBoost: _mb, ...candidate } = byScore[sIdx++]
+        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } = byScore[sIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)

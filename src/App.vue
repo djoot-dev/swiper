@@ -220,12 +220,36 @@ const partnerPositiveKeys = computed(() => {
   return map
 })
 
+const partnerWatchlistKeys = computed(() => {
+  const map = new Map<string, number>()
+  for (const s of allSwipes.value) {
+    if (s.user_id === currentUserId.value) continue
+    if (s.action !== 'watchlist') continue
+    const key = `${s.media_type}:${s.tmdb_id}`
+    map.set(key, (map.get(key) ?? 0) + 1)
+  }
+  return map
+})
+
+const partnerDislikedKeys = computed(() => {
+  const map = new Map<string, number>()
+  for (const s of allSwipes.value) {
+    if (s.user_id === currentUserId.value) continue
+    if (s.action !== 'dislike') continue
+    const key = `${s.media_type}:${s.tmdb_id}`
+    map.set(key, (map.get(key) ?? 0) + 1)
+  }
+  return map
+})
+
 const rankedDeck = computed(() =>
   buildRankedDeck({
     catalog: catalog.value,
     filter: mediaFilter.value,
     mySwipedKeys: mySwipedKeys.value,
     partnerPositiveKeys: partnerPositiveKeys.value,
+    partnerWatchlistKeys: partnerWatchlistKeys.value,
+    partnerDislikedKeys: partnerDislikedKeys.value,
     memberWeights: memberWeights.value,
     isShared: activeProfile.value?.type === 'shared',
     allSwipes: allSwipes.value,
@@ -313,38 +337,17 @@ const forYouDeck = computed(() => {
     filter: mediaFilter.value,
     mySwipedKeys: mySwipedKeys.value,
     partnerPositiveKeys: partnerPositiveKeys.value,
+    partnerWatchlistKeys: partnerWatchlistKeys.value,
+    partnerDislikedKeys: partnerDislikedKeys.value,
+    excludePartnerDisliked: activeProfile.value?.type === 'shared',
     memberWeights: memberWeights.value,
     isShared: activeProfile.value?.type === 'shared',
     allSwipes: allSwipes.value,
     boostedGenres: boostedGenres.value,
-    includeExplore: true,
+    includeExplore: false,
     filters: discoveryFilters.value,
   })
 })
-
-function roundRobinSeeds(
-  groups: Array<Array<{ id: number; title: string }>>,
-  limit = 10
-): Array<{ id: number; title: string }> {
-  const picked: Array<{ id: number; title: string }> = []
-  const used = new Set<number>()
-  let round = 0
-  while (picked.length < limit) {
-    let addedAny = false
-    for (const group of groups) {
-      if (picked.length >= limit) break
-      const candidate = group[round]
-      if (!candidate) continue
-      addedAny = true
-      if (used.has(candidate.id)) continue
-      used.add(candidate.id)
-      picked.push(candidate)
-    }
-    if (!addedAny) break
-    round += 1
-  }
-  return picked
-}
 
 function buildDiscoveryHints() {
   const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
@@ -352,14 +355,8 @@ function buildDiscoveryHints() {
   const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
   const movieGroups = getMemberSeedGroups(allSwipes.value, 'movie', 8)
   const tvGroups = getMemberSeedGroups(allSwipes.value, 'tv', 8)
-  const seedMovies =
-    movieGroups.length > 1
-      ? roundRobinSeeds(movieGroups, 10)
-      : getTopSeedSwipes(allSwipes.value, 'movie', 10)
-  const seedTv =
-    tvGroups.length > 1
-      ? roundRobinSeeds(tvGroups, 10)
-      : getTopSeedSwipes(allSwipes.value, 'tv', 10)
+  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10)
+  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10)
   const memberSeedMovies = movieGroups.map((g) => g.map((s) => s.id))
   const memberSeedTv = tvGroups.map((g) => g.map((s) => s.id))
   const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
