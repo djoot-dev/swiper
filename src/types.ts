@@ -142,6 +142,17 @@ export interface MovieNightFilters {
   deckSize: number | null
 }
 
+export interface MovieNightTieBreak {
+  id: string
+  candidate_keys: string[]
+  sequence: string[]
+  winner_key: string
+  duration_ms: number
+  triggered_by?: string
+  started_at?: string
+  ends_at?: string
+}
+
 export interface MovieNightSession {
   id: string
   profile_id: string
@@ -151,6 +162,7 @@ export interface MovieNightSession {
   filters: MovieNightFilters
   deck: MediaItem[]
   winner: MediaItem | null
+  tiebreak?: MovieNightTieBreak | null
   created_at: string
   updated_at: string
 }

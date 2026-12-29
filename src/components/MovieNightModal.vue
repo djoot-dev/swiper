@@ -18,6 +18,7 @@ import type {
   MediaItem,
   MovieNightFilters,
   MovieNightSession,
+  MovieNightTieBreak,
   MovieNightVote,
   MovieNightVoteValue,
   Profile,
@@ -28,7 +29,10 @@ import type {
 import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
 import {
+  areSameTieCandidates,
   buildRunoffDeck,
+  buildTieBreakPlan,
+  getTieBreakFrame,
   getTopTieCandidates,
   getUnanimousMatches,
   mediaKey,
@@ -160,13 +164,22 @@ function onDetailRemove(item: MediaItem) {
   emit('removeSwipe', item)
   selectedDetail.value = null
 }
+const startingTieBreak = ref(false)
 const spinningWinner = ref(false)
 const highlightedKey = ref<string | null>(null)
 const tieBreakDone = ref(false)
+const activeTieBreakId = ref<string | null>(null)
+const activeTieBreak = ref<MovieNightTieBreak | null>(null)
+const tieBreakProgress = ref(0)
+const tieBreakBurstKey = ref(0)
 
 let channel: RealtimeChannel | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let spinTimer: ReturnType<typeof setTimeout> | null = null
+let serverClockOffsetMs: number | null = null
+let tieBreakRaf: number | null = null
+let tieBreakStartFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let tieBreakPendingDbTimer: ReturnType<typeof setTimeout> | null = null
+let tieBreakReducedTimer: ReturnType<typeof setTimeout> | null = null
 let quickSpinRaf: number | null = null
 let quickSpinTickTimer: ReturnType<typeof setTimeout> | null = null
 let quickSpinFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -276,6 +289,42 @@ const rankedResults = computed<RankedMovieNightItem[]>(() => {
 const topTies = computed(() => getTopTieCandidates(rankedResults.value))
 const topTieKeys = computed(() => new Set(topTies.value.map((t) => t.key)))
 
+const deckByKey = computed(() => {
+  const map = new Map<string, MediaItem>()
+  for (const item of deck.value) {
+    map.set(mediaKey(item), item)
+  }
+  return map
+})
+
+const isTieBreakRelevant = computed(() => {
+  if (spinningWinner.value) return true
+  if (!tieBreakDone.value || !activeTieBreak.value || session.value?.winner) return false
+  if (topTies.value.length < 2) return false
+  return areSameTieCandidates(
+    activeTieBreak.value.candidate_keys,
+    topTies.value.map((t) => t.key)
+  )
+})
+
+const activeTieBreakMedia = computed<MediaItem | null>(() => {
+  if (!highlightedKey.value) return null
+  return deckByKey.value.get(highlightedKey.value) ?? null
+})
+
+const tieBreakTriggerName = computed<string | null>(() => {
+  if (isPersonal.value || !activeTieBreak.value?.triggered_by) return null
+  return memberNameById.value.get(activeTieBreak.value.triggered_by) ?? 'Member'
+})
+
+function isTieBreakPicked(key: string): boolean {
+  return isTieBreakRelevant.value && tieBreakDone.value && highlightedKey.value === key
+}
+
+function isTieBreakHighlighted(key: string): boolean {
+  return (spinningWinner.value || isTieBreakRelevant.value) && highlightedKey.value === key
+}
+
 const canUndoLastVote = computed(() => myVotedCount.value > 0 && session.value?.status === 'active')
 
 const isHost = computed(() => session.value?.created_by === props.currentUserId)
@@ -311,6 +360,7 @@ watch(
   () => props.initialSession,
   (next) => {
     if (next && next.id !== session.value?.id) {
+      resetTieBreakState()
       session.value = next
       viewingResults.value = next.status === 'finished'
       void loadVotesAndSubscribe(next.id)
@@ -345,30 +395,164 @@ function deleteVoteLocal(target: Partial<MovieNightVote>) {
   )
 }
 
-function applySessionUpdate(updated: MovieNightSession) {
+function stripSender(payload: Record<string, unknown>): {
+  isSelf: boolean
+  data: Record<string, unknown>
+} {
+  const { _sender, ...data } = payload
+  return {
+    isSelf: _sender === props.currentUserId,
+    data,
+  }
+}
+
+function cancelTieBreakAnimation() {
+  if (tieBreakRaf !== null) {
+    cancelAnimationFrame(tieBreakRaf)
+    tieBreakRaf = null
+  }
+  if (tieBreakStartFallbackTimer) {
+    clearTimeout(tieBreakStartFallbackTimer)
+    tieBreakStartFallbackTimer = null
+  }
+  if (tieBreakPendingDbTimer) {
+    clearTimeout(tieBreakPendingDbTimer)
+    tieBreakPendingDbTimer = null
+  }
+  if (tieBreakReducedTimer) {
+    clearTimeout(tieBreakReducedTimer)
+    tieBreakReducedTimer = null
+  }
+}
+
+function resetTieBreakState() {
+  cancelTieBreakAnimation()
+  startingTieBreak.value = false
+  spinningWinner.value = false
+  highlightedKey.value = null
+  tieBreakDone.value = false
+  activeTieBreakId.value = null
+  activeTieBreak.value = null
+  tieBreakProgress.value = 0
+}
+
+function applyTieBreakSettled(tb: MovieNightTieBreak) {
+  cancelTieBreakAnimation()
+  activeTieBreakId.value = tb.id
+  activeTieBreak.value = tb
+  startingTieBreak.value = false
+  highlightedKey.value = tb.winner_key
+  tieBreakProgress.value = 1
+  spinningWinner.value = false
+  tieBreakDone.value = true
+}
+
+function isValidTieBreak(value: unknown): value is MovieNightTieBreak {
+  if (!value || typeof value !== 'object') return false
+  const tb = value as Partial<MovieNightTieBreak>
+  return (
+    typeof tb.id === 'string' &&
+    Array.isArray(tb.candidate_keys) &&
+    Array.isArray(tb.sequence) &&
+    tb.sequence.length > 0 &&
+    typeof tb.winner_key === 'string' &&
+    typeof tb.duration_ms === 'number'
+  )
+}
+
+function syncTieBreakFromSession(
+  tb: MovieNightTieBreak | null | undefined,
+  source: 'postgres' | 'poll' | 'init' | 'session'
+) {
+  if (
+    !tb ||
+    !isValidTieBreak(tb) ||
+    !session.value ||
+    session.value.winner ||
+    session.value.status === 'finished' ||
+    session.value.status === 'cancelled'
+  ) {
+    if (spinningWinner.value || startingTieBreak.value) {
+      cancelTieBreakAnimation()
+      spinningWinner.value = false
+      startingTieBreak.value = false
+    }
+    return
+  }
+
+  if (tb.id === activeTieBreakId.value) return
+
+  if (source === 'postgres') {
+    if (!isPersonal.value) {
+      if (tieBreakPendingDbTimer) clearTimeout(tieBreakPendingDbTimer)
+      tieBreakPendingDbTimer = setTimeout(() => {
+        tieBreakPendingDbTimer = null
+        if (activeTieBreakId.value !== tb.id && !session.value?.winner) {
+          playTieBreak(tb, 220)
+        }
+      }, 180)
+      return
+    }
+    playTieBreak(tb, 0)
+    return
+  }
+
+  const approxNow = Date.now() + (serverClockOffsetMs ?? 0)
+  const startedMs = tb.started_at ? Date.parse(tb.started_at) : NaN
+  const endsMs = tb.ends_at
+    ? Date.parse(tb.ends_at)
+    : Number.isFinite(startedMs)
+      ? startedMs + tb.duration_ms
+      : NaN
+
+  if (Number.isFinite(endsMs) && approxNow >= endsMs) {
+    applyTieBreakSettled(tb)
+    return
+  }
+
+  const elapsed = Number.isFinite(startedMs)
+    ? Math.max(0, Math.min(tb.duration_ms - 150, approxNow - startedMs))
+    : 0
+  playTieBreak(tb, elapsed)
+}
+
+function applySessionUpdate(
+  updated: MovieNightSession,
+  source: 'session' | 'postgres' | 'poll' | 'init' = 'session'
+) {
   session.value = updated
   emit('sessionChanged', updated.status === 'cancelled' ? null : updated)
   if (updated.status === 'finished') {
+    cancelTieBreakAnimation()
+    spinningWinner.value = false
+    startingTieBreak.value = false
     viewingResults.value = true
     if (session.value) {
       void refreshSessionAndVotes(updated.id)
     }
+    return
   }
   if (updated.status === 'cancelled') {
+    resetTieBreakState()
     emit('close')
+    return
   }
+  syncTieBreakFromSession(updated.tiebreak, source)
 }
 
 function broadcastEvent(event: string, payload: Record<string, unknown>) {
   if (!channel) return
-  void channel.send({
+  return channel.send({
     type: 'broadcast',
     event,
-    payload,
+    payload: {
+      ...payload,
+      _sender: props.currentUserId,
+    },
   })
 }
 
-async function refreshSessionAndVotes(sessionId: string) {
+async function refreshSessionAndVotes(sessionId: string, isInitial = false) {
   const [sessionRes, votesRes] = await Promise.all([
     supabase.from('movie_night_sessions').select('*').eq('id', sessionId).maybeSingle(),
     supabase.from('movie_night_votes').select('*').eq('session_id', sessionId),
@@ -382,9 +566,13 @@ async function refreshSessionAndVotes(sessionId: string) {
     const changed =
       latest.status !== session.value.status ||
       latest.updated_at !== session.value.updated_at ||
-      Boolean(latest.winner) !== Boolean(session.value.winner)
+      Boolean(latest.winner) !== Boolean(session.value.winner) ||
+      (latest.tiebreak?.id ?? null) !== (session.value.tiebreak?.id ?? null)
+    const source = isInitial ? 'init' : 'poll'
     if (changed) {
-      applySessionUpdate(latest)
+      applySessionUpdate(latest, source)
+    } else {
+      syncTieBreakFromSession(latest.tiebreak, source)
     }
   }
 }
@@ -426,10 +614,7 @@ function cleanupChannel() {
     clearInterval(pollTimer)
     pollTimer = null
   }
-  if (spinTimer) {
-    clearTimeout(spinTimer)
-    spinTimer = null
-  }
+  cancelTieBreakAnimation()
   cancelQuickSpin()
   if (channel) {
     supabase.removeChannel(channel)
@@ -449,14 +634,14 @@ onMounted(() => {
 
 async function loadVotesAndSubscribe(sessionId: string) {
   cleanupChannel()
-  await refreshSessionAndVotes(sessionId)
+  await refreshSessionAndVotes(sessionId, true)
   startPolling(sessionId)
 
   channel = supabase
     .channel(`movie-night:${sessionId}`, {
       config: {
         presence: { key: props.currentUserId },
-        broadcast: { self: false },
+        broadcast: { self: true },
       },
     })
     .on('presence', { event: 'sync' }, () => {
@@ -467,28 +652,49 @@ async function loadVotesAndSubscribe(sessionId: string) {
       onlineUserIds.value = ids
     })
     .on('broadcast', { event: 'vote_upsert' }, ({ payload }) => {
-      if (payload && typeof payload === 'object') {
-        upsertVoteLocal(payload as MovieNightVote)
-      }
+      if (!payload || typeof payload !== 'object') return
+      const { isSelf, data } = stripSender(payload as Record<string, unknown>)
+      if (isSelf) return
+      upsertVoteLocal(data as unknown as MovieNightVote)
     })
     .on('broadcast', { event: 'vote_delete' }, ({ payload }) => {
-      if (payload && typeof payload === 'object') {
-        deleteVoteLocal(payload as Partial<MovieNightVote>)
-      }
+      if (!payload || typeof payload !== 'object') return
+      const { isSelf, data } = stripSender(payload as Record<string, unknown>)
+      if (isSelf) return
+      deleteVoteLocal(data as Partial<MovieNightVote>)
     })
     .on('broadcast', { event: 'session_update' }, ({ payload }) => {
-      if (payload && typeof payload === 'object') {
-        applySessionUpdate(payload as MovieNightSession)
-      }
+      if (!payload || typeof payload !== 'object') return
+      const { isSelf, data } = stripSender(payload as Record<string, unknown>)
+      if (isSelf) return
+      applySessionUpdate(data as unknown as MovieNightSession, 'session')
     })
-    .on('broadcast', { event: 'tiebreak' }, ({ payload }) => {
-      if (payload && typeof payload === 'object' && 'key' in payload) {
-        highlightedKey.value = String((payload as { key: unknown }).key)
-        tieBreakDone.value = Boolean((payload as { done?: unknown }).done)
-        if (tieBreakDone.value) {
-          void scrollToResult(highlightedKey.value)
+    .on('broadcast', { event: 'tiebreak_start' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return
+      const tb = (payload as { tiebreak?: unknown }).tiebreak
+      if (!isValidTieBreak(tb)) return
+      if (tieBreakStartFallbackTimer) {
+        clearTimeout(tieBreakStartFallbackTimer)
+        tieBreakStartFallbackTimer = null
+      }
+      if (tieBreakPendingDbTimer) {
+        clearTimeout(tieBreakPendingDbTimer)
+        tieBreakPendingDbTimer = null
+      }
+      startingTieBreak.value = false
+      if (activeTieBreakId.value === tb.id) return
+      if (session.value) {
+        session.value = { ...session.value, tiebreak: tb }
+        if (
+          !areSameTieCandidates(
+            tb.candidate_keys,
+            topTies.value.map((t) => t.key)
+          )
+        ) {
+          void refreshSessionAndVotes(session.value.id)
         }
       }
+      playTieBreak(tb, 0)
     })
     .on(
       'postgres_changes',
@@ -500,7 +706,7 @@ async function loadVotesAndSubscribe(sessionId: string) {
       },
       (payload) => {
         if (payload.new && typeof payload.new === 'object') {
-          applySessionUpdate(payload.new as MovieNightSession)
+          applySessionUpdate(payload.new as MovieNightSession, 'postgres')
         }
       }
     )
@@ -568,6 +774,7 @@ async function createSession() {
   }
 
   const created = data as MovieNightSession
+  resetTieBreakState()
   session.value = created
   viewingResults.value = false
   emit('sessionChanged', created)
@@ -704,34 +911,144 @@ async function scrollToResult(key: string) {
   if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
-function spinTieBreaker() {
-  const pool = topTies.value
-  if (pool.length < 2 || spinningWinner.value) return
+function playTieBreak(tb: MovieNightTieBreak, initialElapsedMs = 0) {
+  cancelTieBreakAnimation()
+  activeTieBreakId.value = tb.id
+  activeTieBreak.value = tb
+  startingTieBreak.value = false
   spinningWinner.value = true
   tieBreakDone.value = false
-  let ticks = 0
-  let lastKey = highlightedKey.value
-  const maxTicks = 12
-  const step = () => {
-    // Alternate cleanly when only 2 items are tied so the animation clearly jumps
-    const candidates = pool.length === 2 ? pool.filter((p) => p.key !== lastKey) : pool
-    const pick = (candidates.length > 0 ? candidates : pool)[
-      Math.floor(Math.random() * (candidates.length > 0 ? candidates.length : pool.length))
-    ]
-    lastKey = pick.key
-    highlightedKey.value = pick.key
-    ticks += 1
-    const done = ticks >= maxTicks
-    broadcastEvent('tiebreak', { key: pick.key, done })
-    if (!done) {
-      spinTimer = setTimeout(step, 65 + ticks * 16)
-    } else {
-      spinningWinner.value = false
-      tieBreakDone.value = true
-      void scrollToResult(pick.key)
+  viewingResults.value = true
+
+  const settle = () => {
+    tieBreakRaf = null
+    tieBreakReducedTimer = null
+    highlightedKey.value = tb.winner_key
+    tieBreakProgress.value = 1
+    spinningWinner.value = false
+    tieBreakDone.value = true
+    tieBreakBurstKey.value += 1
+    try {
+      navigator.vibrate?.([16, 28, 24])
+    } catch {
+      // Haptics not supported
+    }
+    void scrollToResult(tb.winner_key)
+  }
+
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+  if (prefersReduced) {
+    highlightedKey.value = tb.winner_key
+    tieBreakProgress.value = Math.max(0, Math.min(1, initialElapsedMs / tb.duration_ms))
+    const remaining = Math.max(150, tb.duration_ms - initialElapsedMs)
+    tieBreakReducedTimer = setTimeout(settle, remaining)
+    return
+  }
+
+  const startPerf = performance.now() - Math.max(0, initialElapsedMs)
+  let lastStepIndex = -1
+
+  const tick = (now: number) => {
+    const elapsed = now - startPerf
+    const frame = getTieBreakFrame(tb, elapsed)
+    tieBreakProgress.value = frame.progress
+    highlightedKey.value = frame.key
+
+    if (frame.done) {
+      settle()
+      return
+    }
+
+    if (frame.index !== lastStepIndex) {
+      lastStepIndex = frame.index
+      try {
+        navigator.vibrate?.(6)
+      } catch {
+        // Haptics not supported
+      }
+    }
+
+    tieBreakRaf = requestAnimationFrame(tick)
+  }
+
+  tieBreakRaf = requestAnimationFrame(tick)
+}
+
+async function spinTieBreaker() {
+  if (!session.value || session.value.winner) return
+  const pool = topTies.value
+  if (pool.length < 2 || spinningWinner.value || startingTieBreak.value) return
+
+  const draft = buildTieBreakPlan(pool)
+  if (!draft) return
+
+  startingTieBreak.value = true
+  errorMsg.value = ''
+
+  const { data, error } = await supabase.rpc('start_movie_night_tiebreak', {
+    p_session_id: session.value.id,
+    p_tiebreak: draft,
+  })
+
+  if (error || !data || typeof data !== 'object') {
+    startingTieBreak.value = false
+    errorMsg.value = error?.message || 'Could not start tie-break.'
+    return
+  }
+
+  const res = data as {
+    tiebreak?: MovieNightTieBreak
+    created?: boolean
+    server_now?: string
+  }
+
+  if (!isValidTieBreak(res.tiebreak)) {
+    startingTieBreak.value = false
+    errorMsg.value = 'Received invalid tie-break response.'
+    return
+  }
+
+  if (res.server_now) {
+    const serverMs = Date.parse(res.server_now)
+    if (Number.isFinite(serverMs)) {
+      serverClockOffsetMs = serverMs - Date.now()
     }
   }
-  step()
+
+  const tb = res.tiebreak
+  session.value = { ...session.value, tiebreak: tb }
+
+  if (activeTieBreakId.value === tb.id) {
+    startingTieBreak.value = false
+    return
+  }
+
+  if (isPersonal.value || !channel) {
+    startingTieBreak.value = false
+    playTieBreak(tb, 0)
+    return
+  }
+
+  if (tieBreakStartFallbackTimer) clearTimeout(tieBreakStartFallbackTimer)
+  tieBreakStartFallbackTimer = setTimeout(() => {
+    tieBreakStartFallbackTimer = null
+    if (activeTieBreakId.value !== tb.id) {
+      startingTieBreak.value = false
+      const approxNow = Date.now() + (serverClockOffsetMs ?? 0)
+      const startedMs = tb.started_at ? Date.parse(tb.started_at) : NaN
+      const elapsed = Number.isFinite(startedMs)
+        ? Math.max(0, Math.min(tb.duration_ms - 150, approxNow - startedMs))
+        : 0
+      playTieBreak(tb, elapsed)
+    }
+  }, 450)
+
+  if (res.created) {
+    void broadcastEvent('tiebreak_start', { tiebreak: tb })
+  }
 }
 
 function buildSpinReel(pool: MediaItem[]): { reel: MediaItem[]; winner: MediaItem; winnerIndex: number } {
@@ -1612,13 +1929,95 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <button
           v-if="!session.winner && topTies.length >= 2"
           type="button"
-          class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25"
-          :disabled="spinningWinner"
+          class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25 disabled:opacity-50"
+          :disabled="spinningWinner || startingTieBreak"
           @click="spinTieBreaker"
         >
-          <Shuffle class="h-3.5 w-3.5" />
-          {{ spinningWinner ? 'Spinning…' : `Break tie (${topTies.length})` }}
+          <Shuffle class="h-3.5 w-3.5" :class="spinningWinner || startingTieBreak ? 'animate-spin' : ''" />
+          {{
+            startingTieBreak
+              ? 'Starting…'
+              : spinningWinner
+                ? 'Spinning…'
+                : isTieBreakRelevant && tieBreakDone
+                  ? `Break tie again (${topTies.length})`
+                  : `Break tie (${topTies.length})`
+          }}
         </button>
+      </div>
+
+      <!-- Live Tie-Break Spotlight Card -->
+      <div
+        v-if="!session.winner && (spinningWinner || isTieBreakRelevant) && activeTieBreak && activeTieBreakMedia"
+        class="relative mb-3 overflow-hidden rounded-2xl border p-3 transition-colors duration-200"
+        :class="
+          spinningWinner
+            ? 'border-amber-400/50 bg-gradient-to-br from-amber-400/15 via-zinc-900/95 to-zinc-950 shadow-lg shadow-amber-500/15'
+            : 'border-amber-300/60 bg-gradient-to-br from-amber-400/20 via-zinc-900 to-zinc-950 shadow-xl shadow-amber-500/25'
+        "
+      >
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <span
+            class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+            :class="
+              spinningWinner
+                ? 'bg-amber-400/20 text-amber-200'
+                : 'bg-amber-400 text-zinc-950'
+            "
+          >
+            <Shuffle v-if="spinningWinner" class="h-3 w-3 animate-spin" />
+            <Sparkles v-else class="h-3 w-3" />
+            {{
+              spinningWinner
+                ? `Breaking ${activeTieBreak.candidate_keys.length}-way tie…`
+                : 'Tie-break pick'
+            }}
+          </span>
+          <span v-if="tieBreakTriggerName" class="truncate text-[10px] text-zinc-400">
+            Started by {{ tieBreakTriggerName }}
+          </span>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <div class="relative h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-amber-300/30 bg-zinc-800">
+            <img
+              v-if="posterUrl(activeTieBreakMedia.poster_path)"
+              :src="posterUrl(activeTieBreakMedia.poster_path)!"
+              :alt="activeTieBreakMedia.title"
+              class="h-full w-full object-cover"
+            />
+            <div
+              v-if="tieBreakDone && !spinningWinner"
+              :key="`tb-shimmer-${tieBreakBurstKey}`"
+              class="spin-shimmer pointer-events-none absolute inset-0"
+            />
+          </div>
+
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-bold text-white">{{ activeTieBreakMedia.title }}</p>
+            <p class="mt-0.5 text-[11px] text-zinc-400">
+              {{ activeTieBreakMedia.release_year }}
+              <span v-if="activeTieBreakMedia.runtime"> · {{ activeTieBreakMedia.runtime }}m</span>
+              · ★ {{ Number(activeTieBreakMedia.vote_average ?? 0).toFixed(1) }}
+            </p>
+            <div v-if="spinningWinner" class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                class="h-full rounded-full bg-gradient-to-r from-amber-300 to-amber-500 transition-[width] duration-75 ease-linear"
+                :style="{ width: `${Math.round(tieBreakProgress * 100)}%` }"
+              />
+            </div>
+          </div>
+
+          <button
+            v-if="tieBreakDone && !spinningWinner"
+            type="button"
+            :disabled="actionBusy"
+            class="shrink-0 rounded-xl bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-zinc-950 shadow-md shadow-amber-500/30 transition hover:bg-amber-300 disabled:opacity-40"
+            @click="lockWinner(activeTieBreakMedia)"
+          >
+            Lock in
+          </button>
+        </div>
       </div>
 
       <!-- Ranked List -->
@@ -1629,7 +2028,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           :data-result-key="entry.key"
           class="flex items-center gap-3 rounded-2xl border p-2.5 transition-all duration-150"
           :class="
-            highlightedKey === entry.key
+            isTieBreakHighlighted(entry.key)
               ? 'scale-[1.02] border-amber-300 bg-amber-400/25 ring-2 ring-amber-400 shadow-xl shadow-amber-500/30'
               : entry.isUnanimousYes
                 ? 'border-emerald-400/35 bg-emerald-500/10'
@@ -1655,7 +2054,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-[10px] font-bold text-zinc-500">#{{ idx + 1 }}</span>
               <span
-                v-if="highlightedKey === entry.key && tieBreakDone"
+                v-if="isTieBreakPicked(entry.key)"
                 class="rounded-full bg-amber-400 px-1.5 py-0.5 text-[9px] font-bold uppercase text-zinc-950"
               >
                 Tie-break pick
@@ -1673,7 +2072,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
                 Vetoed
               </span>
               <span
-                v-if="!session.winner && topTies.length >= 2 && topTieKeys.has(entry.key) && !(highlightedKey === entry.key && tieBreakDone)"
+                v-if="!session.winner && topTies.length >= 2 && topTieKeys.has(entry.key) && !isTieBreakPicked(entry.key)"
                 class="rounded-full border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200"
               >
                 Tied
@@ -1698,13 +2097,13 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             :disabled="actionBusy"
             class="shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition disabled:opacity-40"
             :class="
-              highlightedKey === entry.key && tieBreakDone
+              isTieBreakPicked(entry.key)
                 ? 'bg-amber-400 text-zinc-950 shadow-md shadow-amber-500/30 hover:bg-amber-300'
                 : 'bg-amber-400/20 text-amber-200 hover:bg-amber-400 hover:text-zinc-950'
             "
             @click="lockWinner(entry.media)"
           >
-            {{ highlightedKey === entry.key && tieBreakDone ? 'Lock in' : 'Pick' }}
+            {{ isTieBreakPicked(entry.key) ? 'Lock in' : 'Pick' }}
           </button>
         </div>
       </div>

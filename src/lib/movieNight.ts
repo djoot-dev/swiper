@@ -1,6 +1,7 @@
 import type {
   MediaItem,
   MovieNightFilters,
+  MovieNightTieBreak,
   MovieNightVote,
   MovieNightVoteValue,
 } from '../types'
@@ -148,4 +149,143 @@ export function getTopTieCandidates(ranked: RankedMovieNightItem[]): RankedMovie
       item.noCount === top.noCount &&
       item.score === top.score
   )
+}
+
+export const TIE_BREAK_DURATION_MS = 2400
+export const TIE_BREAK_STEPS = 18
+
+export function areSameTieCandidates(a: string[], b: string[]): boolean {
+  const setA = new Set(a)
+  const setB = new Set(b)
+  if (setA.size !== setB.size) return false
+  for (const key of setA) {
+    if (!setB.has(key)) return false
+  }
+  return true
+}
+
+export function buildTieBreakPlan(
+  candidates: RankedMovieNightItem[],
+  options: {
+    durationMs?: number
+    steps?: number
+    rng?: () => number
+    id?: string
+  } = {}
+): MovieNightTieBreak | null {
+  if (candidates.length < 2) return null
+
+  const rng = options.rng ?? Math.random
+  const durationMs = options.durationMs ?? TIE_BREAK_DURATION_MS
+  const steps = Math.max(4, options.steps ?? TIE_BREAK_STEPS)
+  const candidateKeys = candidates.map((c) => c.key)
+  const winnerKey = candidateKeys[Math.floor(rng() * candidateKeys.length)]
+  const id =
+    options.id ??
+    (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `tb-${Date.now()}-${rng().toString(36).slice(2, 8)}`)
+
+  const sequence: string[] = []
+  if (candidateKeys.length === 2) {
+    const otherKey = candidateKeys[0] === winnerKey ? candidateKeys[1] : candidateKeys[0]
+    for (let i = 0; i < steps; i++) {
+      sequence.push((steps - 1 - i) % 2 === 0 ? winnerKey : otherKey)
+    }
+  } else {
+    let bag: string[] = []
+    const refillBag = () => {
+      bag = [...candidateKeys]
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1))
+        ;[bag[i], bag[j]] = [bag[j], bag[i]]
+      }
+    }
+
+    for (let i = 0; i < steps - 1; i++) {
+      const prevKey = i > 0 ? sequence[i - 1] : null
+      const avoidWinner = i === steps - 2
+      let picked: string | null = null
+
+      for (let attempt = 0; attempt < 2 && picked === null; attempt++) {
+        if (bag.length === 0) refillBag()
+        const idx = bag.findIndex(
+          (key) => key !== prevKey && (!avoidWinner || key !== winnerKey)
+        )
+        if (idx >= 0) {
+          picked = bag.splice(idx, 1)[0]
+        } else {
+          bag = []
+        }
+      }
+
+      if (picked === null) {
+        const fallback = candidateKeys.filter(
+          (key) => key !== prevKey && (!avoidWinner || key !== winnerKey)
+        )
+        const pool = fallback.length > 0 ? fallback : candidateKeys
+        picked = pool[Math.floor(rng() * pool.length)]
+      }
+
+      sequence.push(picked)
+    }
+    sequence.push(winnerKey)
+  }
+
+  return {
+    id,
+    candidate_keys: candidateKeys,
+    sequence,
+    winner_key: winnerKey,
+    duration_ms: durationMs,
+  }
+}
+
+export function getTieBreakStepTimestamps(steps: number, durationMs: number): number[] {
+  if (steps <= 1) return [0]
+  const timestamps: number[] = []
+  for (let i = 0; i < steps; i++) {
+    const u = i / (steps - 1)
+    timestamps.push(durationMs * (0.28 * u + 0.72 * Math.pow(u, 2.3)))
+  }
+  return timestamps
+}
+
+export function getTieBreakFrame(
+  tiebreak: Pick<MovieNightTieBreak, 'sequence' | 'winner_key' | 'duration_ms'>,
+  elapsedMs: number
+): { index: number; key: string; progress: number; done: boolean } {
+  const { sequence, winner_key, duration_ms } = tiebreak
+  if (sequence.length === 0 || elapsedMs >= duration_ms) {
+    return {
+      index: Math.max(0, sequence.length - 1),
+      key: winner_key,
+      progress: 1,
+      done: true,
+    }
+  }
+  if (elapsedMs <= 0) {
+    return {
+      index: 0,
+      key: sequence[0],
+      progress: 0,
+      done: false,
+    }
+  }
+
+  const timestamps = getTieBreakStepTimestamps(sequence.length, duration_ms)
+  let activeIndex = 0
+  for (let i = 0; i < sequence.length - 1; i++) {
+    if (timestamps[i] <= elapsedMs && elapsedMs < timestamps[i + 1]) {
+      activeIndex = i
+      break
+    }
+  }
+
+  return {
+    index: activeIndex,
+    key: sequence[activeIndex],
+    progress: elapsedMs / duration_ms,
+    done: false,
+  }
 }
