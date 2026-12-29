@@ -21,6 +21,7 @@ export type { ApiDiscoverFilters }
 export interface CatalogResponse {
   mode: 'tmdb' | 'mock'
   page: number
+  hasMore?: boolean
   items: MediaItem[]
 }
 
@@ -33,6 +34,10 @@ export interface CatalogRequestOptions {
   seedTv?: number[]
   memberSeedMovies?: number[][]
   memberSeedTv?: number[][]
+  topPeople?: string[]
+  topStudios?: string[]
+  topKeywords?: string[]
+  swipedCount?: number
   excludeKeys?: string[]
   filters?: DiscoveryFilters
 }
@@ -50,6 +55,10 @@ export interface ForYouRequestOptions {
   seedTv?: ForYouSeed[]
   memberSeedMovies?: number[][]
   memberSeedTv?: number[][]
+  topPeople?: string[]
+  topStudios?: string[]
+  topKeywords?: string[]
+  swipedCount?: number
   excludeKeys?: string[]
   filters?: DiscoveryFilters
 }
@@ -96,6 +105,10 @@ export async function fetchMediaCatalog(
     seedTv = [],
     memberSeedMovies = [],
     memberSeedTv = [],
+    topPeople = [],
+    topStudios = [],
+    topKeywords = [],
+    swipedCount = 0,
     excludeKeys = [],
     filters,
   } = options
@@ -112,6 +125,10 @@ export async function fetchMediaCatalog(
         seedTv,
         memberSeedMovies,
         memberSeedTv,
+        topPeople,
+        topStudios,
+        topKeywords,
+        swipedCount,
         excludeKeys,
         ...(apiFilters ? { filters: apiFilters } : {}),
       },
@@ -120,6 +137,7 @@ export async function fetchMediaCatalog(
       return {
         mode: data.mode === 'tmdb' ? 'tmdb' : 'mock',
         page: Number(data.page ?? page),
+        hasMore: typeof data.hasMore === 'boolean' ? data.hasMore : undefined,
         items: data.items as MediaItem[],
       }
     }
@@ -127,6 +145,7 @@ export async function fetchMediaCatalog(
       return {
         mode: 'tmdb',
         page: Number(data.page ?? page),
+        hasMore: typeof data.hasMore === 'boolean' ? data.hasMore : undefined,
         items: data.items as MediaItem[],
       }
     }
@@ -144,6 +163,7 @@ export async function fetchMediaCatalog(
   return {
     mode: 'mock',
     page: 1,
+    hasMore: false,
     items,
   }
 }
@@ -160,6 +180,10 @@ export async function fetchForYouCatalog(
     seedTv = [],
     memberSeedMovies = [],
     memberSeedTv = [],
+    topPeople = [],
+    topStudios = [],
+    topKeywords = [],
+    swipedCount = 0,
     excludeKeys = [],
     filters,
   } = options
@@ -176,6 +200,10 @@ export async function fetchForYouCatalog(
         seedTv,
         memberSeedMovies,
         memberSeedTv,
+        topPeople,
+        topStudios,
+        topKeywords,
+        swipedCount,
         excludeKeys,
         ...(apiFilters ? { filters: apiFilters } : {}),
       },
@@ -184,6 +212,7 @@ export async function fetchForYouCatalog(
       return {
         mode: data.mode === 'tmdb' ? 'tmdb' : 'mock',
         page: Number(data.page ?? page),
+        hasMore: typeof data.hasMore === 'boolean' ? data.hasMore : undefined,
         items: data.items as MediaItem[],
       }
     }
@@ -194,6 +223,7 @@ export async function fetchForYouCatalog(
   return {
     mode: 'mock',
     page: 1,
+    hasMore: false,
     items: [],
   }
 }

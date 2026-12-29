@@ -30,8 +30,10 @@ import {
   buildRankedDeck,
   emptyWeights,
   getDislikedGenres,
+  getEffectiveRating,
   getMemberSeedGroups,
   getTopAffinityGenres,
+  getTopAffinityTraits,
   getTopSeedSwipes,
   hasActiveDiscoveryFilters,
   normalizeDiscoveryFilters,
@@ -349,25 +351,51 @@ const forYouDeck = computed(() => {
   })
 })
 
-function buildDiscoveryHints() {
+function buildExcludeKeys(loadedItems: MediaItem[] = []): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const key of mySwipedKeys.value) {
+    if (out.length >= 2200) break
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(key)
+    }
+  }
+  for (const item of loadedItems) {
+    if (out.length >= 2500) break
+    const key = `${item.media_type}:${item.tmdb_id}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(key)
+    }
+  }
+  return out
+}
+
+function buildDiscoveryHints(loadedItems: MediaItem[] = []) {
   const fromAffinity = getTopAffinityGenres(allSwipes.value, 3)
   const genres = [...new Set([...boostedGenres.value, ...fromAffinity])].slice(0, 4)
   const excludeGenres = getDislikedGenres(allSwipes.value, genres, 3)
+  const affinityTraits = getTopAffinityTraits(allSwipes.value)
   const movieGroups = getMemberSeedGroups(allSwipes.value, 'movie', 8)
   const tvGroups = getMemberSeedGroups(allSwipes.value, 'tv', 8)
-  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 10)
-  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 10)
+  const seedMovies = getTopSeedSwipes(allSwipes.value, 'movie', 24)
+  const seedTv = getTopSeedSwipes(allSwipes.value, 'tv', 24)
   const memberSeedMovies = movieGroups.map((g) => g.map((s) => s.id))
   const memberSeedTv = tvGroups.map((g) => g.map((s) => s.id))
-  const excludeKeys = [...mySwipedKeys.value].slice(0, 2000)
+  const excludeKeys = buildExcludeKeys(loadedItems)
   return {
     genres,
     boostedGenres: boostedGenres.value,
     excludeGenres,
+    topPeople: affinityTraits.people,
+    topStudios: affinityTraits.studios,
+    topKeywords: affinityTraits.keywords,
+    swipedCount: mySwipedKeys.value.size,
     seedMovies,
     seedTv,
-    seedMovieIds: seedMovies.map((s) => s.id),
-    seedTvIds: seedTv.map((s) => s.id),
+    seedMovieIds: seedMovies.slice(0, 16).map((s) => s.id),
+    seedTvIds: seedTv.slice(0, 16).map((s) => s.id),
     memberSeedMovies,
     memberSeedTv,
     excludeKeys,
@@ -413,7 +441,7 @@ async function fetchForYouPool(reset = false) {
   loadingForYou.value = true
   try {
     const pageToFetch = forYouPage.value
-    const hints = buildDiscoveryHints()
+    const hints = buildDiscoveryHints(reset ? [] : forYouCatalog.value)
     const res = await fetchForYouCatalog('both', {
       page: pageToFetch,
       genres: hints.genres,
@@ -422,15 +450,27 @@ async function fetchForYouPool(reset = false) {
       seedTv: hints.seedTv,
       memberSeedMovies: hints.memberSeedMovies,
       memberSeedTv: hints.memberSeedTv,
+      topPeople: hints.topPeople,
+      topStudios: hints.topStudios,
+      topKeywords: hints.topKeywords,
+      swipedCount: hints.swipedCount,
       excludeKeys: hints.excludeKeys,
       filters: hints.filters,
     })
     if (seq !== forYouSeq) return
-    if (res.mode === 'tmdb' && res.items.length > 0) {
-      mergeForYouItems(res.items)
-      forYouPage.value = pageToFetch + 1
-      forYouLoadedForProfile.value = activeProfileId.value
-      void enrichForYouTop(12, seq)
+    if (res.mode === 'tmdb') {
+      const serverHasMore = res.hasMore ?? res.items.length > 0
+      if (res.items.length > 0) {
+        mergeForYouItems(res.items)
+        forYouLoadedForProfile.value = activeProfileId.value
+        void enrichForYouTop(12, seq)
+      }
+      if (serverHasMore) {
+        forYouPage.value = pageToFetch + 1
+        hasMoreForYou.value = true
+      } else {
+        hasMoreForYou.value = false
+      }
     } else {
       hasMoreForYou.value = false
     }
@@ -577,7 +617,7 @@ function mergeCatalogItems(incoming: MediaItem[]): number {
 async function fetchNextCatalogPage(expectedSeq = deckLoadSeq): Promise<boolean> {
   if (expectedSeq !== deckLoadSeq || !hasMorePages.value) return false
   const pageToFetch = nextPage.value
-  const hints = buildDiscoveryHints()
+  const hints = buildDiscoveryHints(catalog.value)
   const res = await fetchMediaCatalog('both', {
     page: pageToFetch,
     genres: hints.genres,
@@ -587,6 +627,10 @@ async function fetchNextCatalogPage(expectedSeq = deckLoadSeq): Promise<boolean>
     seedTv: hints.seedTvIds,
     memberSeedMovies: hints.memberSeedMovies,
     memberSeedTv: hints.memberSeedTv,
+    topPeople: hints.topPeople,
+    topStudios: hints.topStudios,
+    topKeywords: hints.topKeywords,
+    swipedCount: hints.swipedCount,
     excludeKeys: hints.excludeKeys,
     filters: hints.filters,
   })
@@ -597,12 +641,15 @@ async function fetchNextCatalogPage(expectedSeq = deckLoadSeq): Promise<boolean>
     hasMorePages.value = false
     return false
   }
-  nextPage.value = pageToFetch + 1
-  if (res.items.length === 0) {
+  const serverHasMore = res.hasMore ?? res.items.length > 0
+  if (!serverHasMore) {
     hasMorePages.value = false
     return false
   }
-  mergeCatalogItems(res.items)
+  nextPage.value = pageToFetch + 1
+  if (res.items.length > 0) {
+    mergeCatalogItems(res.items)
+  }
   return true
 }
 
@@ -610,13 +657,25 @@ const enrichingKeys = new Set<string>()
 
 async function enrichUpcomingCandidates(maxItems = 12, expectedSeq = deckLoadSeq) {
   if (catalogMode.value !== 'tmdb') return
-  const targets = rankedDeck.value
-    .filter((item) => {
-      if (item.source !== 'tmdb' || item.enriched) return false
-      const key = `${item.media_type}:${item.tmdb_id}`
-      return !enrichingKeys.has(key)
-    })
-    .slice(0, maxItems)
+  const unenriched = rankedDeck.value.filter((item) => {
+    if (item.source !== 'tmdb' || item.enriched) return false
+    const key = `${item.media_type}:${item.tmdb_id}`
+    return !enrichingKeys.has(key)
+  })
+  const primary = unenriched.slice(0, Math.min(8, maxItems))
+  const bonusBudget = Math.max(0, maxItems - primary.length)
+  const bonus =
+    bonusBudget > 0
+      ? unenriched
+          .slice(primary.length, 40)
+          .sort((a, b) => {
+            const aPot = (a.retrieval_hint ? 2 : 0) + (a.consensus_count ?? 0) + getEffectiveRating(a) / 5
+            const bPot = (b.retrieval_hint ? 2 : 0) + (b.consensus_count ?? 0) + getEffectiveRating(b) / 5
+            return bPot - aPot
+          })
+          .slice(0, bonusBudget)
+      : []
+  const targets = [...primary, ...bonus]
 
   if (targets.length === 0) return
   for (const t of targets) {
@@ -695,7 +754,7 @@ async function loadCatalog(expectedSeq = ++deckLoadSeq) {
   try {
     nextPage.value = 1
     hasMorePages.value = true
-    await ensureDeckDepth(15, 3, expectedSeq, { forceFirstPage: true })
+    await ensureDeckDepth(15, 4, expectedSeq, { forceFirstPage: true })
     if (expectedSeq === deckLoadSeq) {
       syncPinnedCards(rankedDeck.value, true)
     }

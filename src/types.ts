@@ -29,6 +29,10 @@ export interface MediaItem {
   recommended_by?: string[]
   consensus_count?: number
   semantic_score?: number
+  retrieval_hint?: {
+    kind: 'person' | 'studio' | 'keyword'
+    label: string
+  }
 }
 
 export interface ScoredMediaItem extends MediaItem {

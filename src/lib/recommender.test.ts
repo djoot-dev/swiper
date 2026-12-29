@@ -2,11 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import {
   applySwipeToWeights,
   buildRankedDeck,
+  diversifyRankedList,
   emptyWeights,
   getDislikedGenres,
   getEffectiveRating,
+  getFranchiseKey,
   getTasteSummary,
   getTopAffinityGenres,
+  getTopAffinityTraits,
   getTopSeedSwipes,
   hasActiveDiscoveryFilters,
   matchesDiscoveryFilters,
@@ -532,5 +535,332 @@ describe('buildRankedDeck', () => {
     })
     expect(wildcardDeck[2]?.isExplore).toBe(true)
     expect(wildcardDeck[2]?.tmdb_id).toBe(702)
+  })
+
+  test('getTopAffinityTraits extracts repeated positive people, studios, and keywords only', () => {
+    const swipes = [
+      makeSwipe(
+        'u1',
+        makeItem({
+          tmdb_id: 801,
+          title: 'Fav 1',
+          genres: ['Sci-Fi'],
+          directors: ['Denis Villeneuve'],
+          studios: ['A24'],
+          keywords: ['time loop'],
+        }),
+        'like'
+      ),
+      makeSwipe(
+        'u1',
+        makeItem({
+          tmdb_id: 802,
+          title: 'Fav 2',
+          genres: ['Sci-Fi'],
+          directors: ['Denis Villeneuve'],
+          studios: ['A24'],
+          keywords: ['time loop'],
+        }),
+        'like'
+      ),
+      makeSwipe(
+        'u1',
+        makeItem({
+          tmdb_id: 803,
+          title: 'One Off',
+          genres: ['Drama'],
+          directors: ['One Hit Director'],
+          studios: ['One Off Studio'],
+          keywords: ['rare motif'],
+        }),
+        'like'
+      ),
+      makeSwipe(
+        'u1',
+        makeItem({
+          tmdb_id: 804,
+          title: 'Disliked 1',
+          genres: ['Horror'],
+          directors: ['Nope Director'],
+          studios: ['Nope Studio'],
+          keywords: ['jump scare'],
+        }),
+        'dislike'
+      ),
+      makeSwipe(
+        'u1',
+        makeItem({
+          tmdb_id: 805,
+          title: 'Disliked 2',
+          genres: ['Horror'],
+          directors: ['Nope Director'],
+          studios: ['Nope Studio'],
+          keywords: ['jump scare'],
+        }),
+        'dislike'
+      ),
+    ]
+
+    const traits = getTopAffinityTraits(swipes)
+    expect(traits.people).toEqual(['Denis Villeneuve'])
+    expect(traits.studios).toEqual(['A24'])
+    expect(traits.keywords).toEqual(['time loop'])
+  })
+
+  test('applies retrieval_hint before enrichment without double-counting after enrichment', () => {
+    const swipes = [
+      ...Array.from({ length: 4 }, (_, i) =>
+        makeSwipe(
+          'u1',
+          makeItem({
+            tmdb_id: 900 + i,
+            title: `Liked ${i}`,
+            genres: ['Drama'],
+            directors: ['Celine Song'],
+            studios: ['A24'],
+            keywords: ['slow burn'],
+          }),
+          'like'
+        )
+      ),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makeSwipe(
+          'u1',
+          makeItem({
+            tmdb_id: 920 + i,
+            title: `Disliked ${i}`,
+            genres: ['Action'],
+          }),
+          'dislike'
+        )
+      ),
+    ]
+
+    const unenrichedNoHint = makeItem({
+      tmdb_id: 950,
+      title: 'Plain Drama',
+      genres: ['Drama'],
+      vote_average: 7.4,
+    })
+    const unenrichedWithHint = makeItem({
+      tmdb_id: 951,
+      title: 'Hinted Film',
+      genres: ['Drama'],
+      vote_average: 7.4,
+      retrieval_hint: { kind: 'person', label: 'Celine Song' },
+    })
+    const enrichedWithSameHint = makeItem({
+      tmdb_id: 952,
+      title: 'Enriched Film',
+      genres: ['Drama'],
+      vote_average: 7.4,
+      cast: ['Celine Song'],
+      enriched: true,
+      retrieval_hint: { kind: 'person', label: 'Celine Song' },
+    })
+    const enrichedWithoutHint = makeItem({
+      tmdb_id: 953,
+      title: 'Enriched No Hint',
+      genres: ['Drama'],
+      vote_average: 7.4,
+      cast: ['Celine Song'],
+      enriched: true,
+    })
+
+    const deck = buildRankedDeck({
+      catalog: [unenrichedNoHint, unenrichedWithHint, enrichedWithSameHint, enrichedWithoutHint],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: swipes,
+      includeExplore: false,
+      diversify: false,
+    })
+
+    const plain = deck.find((i) => i.tmdb_id === 950)!
+    const hinted = deck.find((i) => i.tmdb_id === 951)!
+    const enrichedDup = deck.find((i) => i.tmdb_id === 952)!
+    const enrichedBase = deck.find((i) => i.tmdb_id === 953)!
+
+    expect(hinted.score).toBeGreaterThan(plain.score)
+    expect(hinted.reason).toBe('Features Celine Song')
+    expect(enrichedDup.score).toBeCloseTo(enrichedBase.score, 5)
+  })
+
+  test('soft-caps stacked enriched traits and compensates unenriched strong genre matches', () => {
+    const swipes = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeSwipe(
+          'u1',
+          makeItem({
+            tmdb_id: 1000 + i,
+            title: `SciFi Hit ${i}`,
+            genres: ['Sci-Fi'],
+            directors: ['Dir A'],
+            writers: ['Writer A'],
+            cast: ['Star A', 'Star B'],
+            studios: ['Studio A'],
+            keywords: ['space', 'ai', 'future'],
+          }),
+          'like'
+        )
+      ),
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeSwipe(
+          'u1',
+          makeItem({
+            tmdb_id: 1020 + i,
+            title: `Horror Miss ${i}`,
+            genres: ['Horror'],
+          }),
+          'dislike'
+        )
+      ),
+    ]
+
+    const stackedEnriched = makeItem({
+      tmdb_id: 1050,
+      title: 'Stacked Enriched',
+      genres: ['Sci-Fi'],
+      directors: ['Dir A'],
+      writers: ['Writer A'],
+      cast: ['Star A', 'Star B'],
+      studios: ['Studio A'],
+      keywords: ['space', 'ai', 'future'],
+      vote_average: 7.4,
+      enriched: true,
+    })
+    const freshUnenriched = makeItem({
+      tmdb_id: 1051,
+      title: 'Fresh Unenriched',
+      genres: ['Sci-Fi'],
+      vote_average: 7.4,
+    })
+    const neutralDrama = makeItem({
+      tmdb_id: 1052,
+      title: 'Neutral Drama',
+      genres: ['Drama'],
+      vote_average: 7.4,
+    })
+
+    const deck = buildRankedDeck({
+      catalog: [stackedEnriched, freshUnenriched, neutralDrama],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: swipes,
+      includeExplore: false,
+      diversify: false,
+    })
+
+    const enrichedItem = deck.find((i) => i.tmdb_id === 1050)!
+    const unenrichedItem = deck.find((i) => i.tmdb_id === 1051)!
+    const neutralItem = deck.find((i) => i.tmdb_id === 1052)!
+
+    // Unenriched strong genre match gets compensation over neutral items
+    expect(unenrichedItem.score).toBeGreaterThan(neutralItem.score)
+    expect(unenrichedItem.match_percent ?? 0).toBeGreaterThanOrEqual(60)
+    // Enriched item stays ahead but soft-capped well below linear sum explosion
+    expect(enrichedItem.score).toBeGreaterThan(unenrichedItem.score)
+    expect(enrichedItem.score - unenrichedItem.score).toBeLessThan(5.3)
+  })
+
+  test('getFranchiseKey extracts sequel stems and diversifyRankedList spreads sequels, directors, and media types', () => {
+    expect(getFranchiseKey('Dune: Part Two')).toBe('dune')
+    expect(getFranchiseKey('John Wick: Chapter 4')).toBe('john wick')
+    expect(getFranchiseKey('Toy Story 3')).toBe('toy story')
+    expect(getFranchiseKey('Rocky II')).toBe('rocky')
+    expect(getFranchiseKey('Up')).toBe('')
+    expect(getFranchiseKey('It')).toBe('')
+
+    const dune1 = makeItem({ tmdb_id: 1101, title: 'Dune', directors: ['Denis Villeneuve'], vote_average: 8.1 })
+    const dune2 = makeItem({ tmdb_id: 1102, title: 'Dune: Part Two', directors: ['Denis Villeneuve'], vote_average: 8.0 })
+    const arrival = makeItem({ tmdb_id: 1103, title: 'Arrival', directors: ['Denis Villeneuve'], vote_average: 7.9 })
+    const otherMovie = makeItem({ tmdb_id: 1104, title: 'Ex Machina', directors: ['Alex Garland'], vote_average: 7.9 })
+
+    const sequelDeck = buildRankedDeck({
+      catalog: [dune1, dune2, arrival, otherMovie],
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      includeExplore: false,
+    })
+    expect(sequelDeck[0]?.tmdb_id).toBe(1101)
+    expect(sequelDeck[1]?.tmdb_id).toBe(1104)
+
+    // Media type balancing in filter: 'both'
+    const movies = Array.from({ length: 4 }, (_, i) => ({
+      ...makeItem({ tmdb_id: 1200 + i, media_type: 'movie', title: `Movie ${i}`, genres: [`Genre${i}`] }),
+      score: 5.0 - i * 0.1,
+      reason: 'Pick',
+    }))
+    const tvShow = {
+      ...makeItem({ tmdb_id: 1210, media_type: 'tv', title: 'Great Show', genres: ['Mystery'] }),
+      score: 4.5,
+      reason: 'Pick',
+    }
+    const balanced = diversifyRankedList([...movies, tvShow], { balanceMediaTypes: true })
+    expect(balanced.slice(0, 3).every((i) => i.media_type === 'movie')).toBe(true)
+    expect(balanced[3]?.media_type).toBe('tv')
+
+    // Strong score gap (e.g. Partner/Boosted picks) is NOT overridden
+    const weakTv = { ...tvShow, score: 1.0 }
+    const unforced = diversifyRankedList([...movies, weakTv], { balanceMediaTypes: true })
+    expect(unforced.slice(0, 4).every((i) => i.media_type === 'movie')).toBe(true)
+  })
+
+  test('UCB wildcard favors under-explored high-rated genres while respecting disliked vetoes', () => {
+    const comedyLikes = Array.from({ length: 8 }, (_, i) =>
+      makeSwipe(
+        'u1',
+        makeItem({ tmdb_id: 1300 + i, title: `Comedy ${i}`, genres: ['Comedy'], release_year: 2022, original_language: 'en' }),
+        'like'
+      )
+    )
+    const comedyDislikes = Array.from({ length: 4 }, (_, i) =>
+      makeSwipe(
+        'u1',
+        makeItem({ tmdb_id: 1320 + i, title: `Bad Comedy ${i}`, genres: ['Comedy'], release_year: 2022, original_language: 'en' }),
+        'dislike'
+      )
+    )
+    const horrorDislikes = Array.from({ length: 6 }, (_, i) =>
+      makeSwipe(
+        'u1',
+        makeItem({ tmdb_id: 1340 + i, title: `Horror ${i}`, genres: ['Horror'], release_year: 2022, original_language: 'en' }),
+        'dislike'
+      )
+    )
+
+    const swipes = [...comedyLikes, ...comedyDislikes, ...horrorDislikes]
+    const catalog = [
+      makeItem({ tmdb_id: 1401, title: 'Com 1', genres: ['Comedy'], vote_average: 7.5, vote_count: 2000, consensus_count: 3, release_year: 2022 }),
+      makeItem({ tmdb_id: 1402, title: 'Com 2', genres: ['Comedy'], vote_average: 7.4, vote_count: 2000, consensus_count: 3, release_year: 2022 }),
+      makeItem({ tmdb_id: 1403, title: 'Com 3', genres: ['Comedy'], vote_average: 7.8, vote_count: 2000, release_year: 2022 }),
+      makeItem({ tmdb_id: 1404, title: 'Mystery Gem', genres: ['Mystery'], vote_average: 7.6, vote_count: 2000, release_year: 1998, original_language: 'en' }),
+      makeItem({ tmdb_id: 1405, title: 'Horror Acclaimed', genres: ['Horror'], vote_average: 8.9, vote_count: 5000, release_year: 1995, original_language: 'en' }),
+    ]
+
+    const deck = buildRankedDeck({
+      catalog,
+      filter: 'movie',
+      mySwipedKeys: new Set(),
+      partnerPositiveKeys: new Map(),
+      memberWeights: [],
+      isShared: false,
+      allSwipes: swipes,
+      includeExplore: true,
+    })
+
+    expect(deck[2]?.isExplore).toBe(true)
+    expect(deck[2]?.tmdb_id).toBe(1404)
+    expect(deck[2]?.reason).toBe('Wildcard · Explore Mystery')
+    expect(deck.find((i) => i.tmdb_id === 1405)?.isExplore).toBeFalsy()
   })
 })

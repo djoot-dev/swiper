@@ -202,10 +202,21 @@ function finalizeStats(
   return out
 }
 
+interface UserAffinityResult {
+  affinity: AffinityMaps
+  genreStats: Record<string, TraitStats>
+  decadeStats: Record<string, TraitStats>
+  languageStats: Record<string, TraitStats>
+  peopleStats: Record<string, TraitStats>
+  studioStats: Record<string, TraitStats>
+  keywordStats: Record<string, TraitStats>
+  ratedCount: number
+}
+
 function buildUserAffinity(
   swipes: SwipeRecord[],
   nowMs: number
-): { affinity: AffinityMaps; genreStats: Record<string, TraitStats> } {
+): UserAffinityResult {
   const genres: Record<string, TraitStats> = {}
   const keywords: Record<string, TraitStats> = {}
   const decades: Record<string, TraitStats> = {}
@@ -215,11 +226,13 @@ function buildUserAffinity(
 
   let totalPos = 0
   let totalNeg = 0
+  let ratedCount = 0
 
   for (const s of swipes) {
     if (!s.media_snapshot?.title) continue
     if (s.action === 'skip') continue
 
+    ratedCount += 1
     const decay = recencyDecay(s.updated_at || s.created_at, nowMs)
     const posAdd =
       s.action === 'like' ? 1.0 * decay : s.action === 'watchlist' ? 0.65 * decay : 0
@@ -267,6 +280,12 @@ function buildUserAffinity(
       languages: finalizeStats(languages, prior, 6),
     },
     genreStats: genres,
+    decadeStats: decades,
+    languageStats: languages,
+    peopleStats: people,
+    studioStats: studios,
+    keywordStats: keywords,
+    ratedCount,
   }
 }
 
@@ -292,10 +311,27 @@ function normalizeLegacyWeights(w: TasteWeights): AffinityMaps {
   }
 }
 
-function buildBlendedAffinityAndGenreCounts(
+interface BlendedAffinityStats {
+  affinity: AffinityMaps
+  genreCounts: Record<string, number>
+  decadeCounts: Record<string, number>
+  languageCounts: Record<string, number>
+  peopleCounts: Record<string, number>
+  studioCounts: Record<string, number>
+  keywordCounts: Record<string, number>
+  totalRatedSwipes: number
+}
+
+function addRawCounts(target: Record<string, number>, stats: Record<string, TraitStats>) {
+  for (const [key, stat] of Object.entries(stats)) {
+    target[key] = (target[key] ?? 0) + stat.rawCount
+  }
+}
+
+function buildBlendedAffinityAndStats(
   swipes: SwipeRecord[],
   nowMs: number
-): { affinity: AffinityMaps; genreCounts: Record<string, number> } {
+): BlendedAffinityStats {
   const byUser = new Map<string, SwipeRecord[]>()
   for (const s of swipes) {
     const list = byUser.get(s.user_id)
@@ -305,18 +341,36 @@ function buildBlendedAffinityAndGenreCounts(
 
   const profiles: AffinityMaps[] = []
   const genreCounts: Record<string, number> = {}
+  const decadeCounts: Record<string, number> = {}
+  const languageCounts: Record<string, number> = {}
+  const peopleCounts: Record<string, number> = {}
+  const studioCounts: Record<string, number> = {}
+  const keywordCounts: Record<string, number> = {}
+  let totalRatedSwipes = 0
 
   for (const userSwipes of byUser.values()) {
-    const ratedCount = userSwipes.filter((s) => s.action !== 'skip').length
-    if (ratedCount === 0) continue
-    const { affinity, genreStats } = buildUserAffinity(userSwipes, nowMs)
-    profiles.push(affinity)
-    for (const [g, stat] of Object.entries(genreStats)) {
-      genreCounts[g] = (genreCounts[g] ?? 0) + stat.rawCount
-    }
+    const res = buildUserAffinity(userSwipes, nowMs)
+    if (res.ratedCount === 0) continue
+    profiles.push(res.affinity)
+    addRawCounts(genreCounts, res.genreStats)
+    addRawCounts(decadeCounts, res.decadeStats)
+    addRawCounts(languageCounts, res.languageStats)
+    addRawCounts(peopleCounts, res.peopleStats)
+    addRawCounts(studioCounts, res.studioStats)
+    addRawCounts(keywordCounts, res.keywordStats)
+    totalRatedSwipes += res.ratedCount
   }
 
-  return { affinity: blendAffinities(profiles), genreCounts }
+  return {
+    affinity: blendAffinities(profiles),
+    genreCounts,
+    decadeCounts,
+    languageCounts,
+    peopleCounts,
+    studioCounts,
+    keywordCounts,
+    totalRatedSwipes,
+  }
 }
 
 export interface TasteSummary {
@@ -330,12 +384,44 @@ export function getTasteSummary(swipes: SwipeRecord[]): TasteSummary {
   if (swipes.length === 0) {
     return { genres: [], people: [], studios: [], keywords: [] }
   }
-  const { affinity } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
+  const { affinity } = buildBlendedAffinityAndStats(swipes, Date.now())
   return {
     genres: topTraits(affinity.genres, 6),
     people: topTraits(affinity.people, 6),
     studios: topTraits(affinity.studios, 5),
     keywords: topTraits(affinity.keywords, 8),
+  }
+}
+
+export interface TopAffinityTraits {
+  people: string[]
+  studios: string[]
+  keywords: string[]
+}
+
+export function getTopAffinityTraits(
+  swipes: SwipeRecord[],
+  limits: { people?: number; studios?: number; keywords?: number } = {}
+): TopAffinityTraits {
+  if (swipes.length === 0) {
+    return { people: [], studios: [], keywords: [] }
+  }
+  const stats = buildBlendedAffinityAndStats(swipes, Date.now())
+  const pickTop = (
+    scores: Record<string, number>,
+    counts: Record<string, number>,
+    limit: number
+  ) =>
+    Object.entries(scores)
+      .filter(([label, score]) => score > 0.22 && (counts[label] ?? 0) >= 2)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([label]) => label)
+
+  return {
+    people: pickTop(stats.affinity.people, stats.peopleCounts, limits.people ?? 4),
+    studios: pickTop(stats.affinity.studios, stats.studioCounts, limits.studios ?? 4),
+    keywords: pickTop(stats.affinity.keywords, stats.keywordCounts, limits.keywords ?? 4),
   }
 }
 
@@ -518,7 +604,7 @@ export function getTopAffinityGenres(
   swipes: SwipeRecord[],
   limit = 3
 ): string[] {
-  const { affinity, genreCounts } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
+  const { affinity, genreCounts } = buildBlendedAffinityAndStats(swipes, Date.now())
   return Object.entries(affinity.genres)
     .filter(([g, score]) => score > 0.12 && (genreCounts[g] ?? 0) >= 3)
     .sort((a, b) => b[1] - a[1])
@@ -643,7 +729,7 @@ export function getDislikedGenres(
   limit = 3
 ): string[] {
   const protectedLower = expandGenreAliases(excludeFromDrop)
-  const { affinity, genreCounts } = buildBlendedAffinityAndGenreCounts(swipes, Date.now())
+  const { affinity, genreCounts } = buildBlendedAffinityAndStats(swipes, Date.now())
   return Object.entries(affinity.genres)
     .filter(
       ([g, score]) =>
@@ -879,10 +965,180 @@ function blendAffinities(profiles: AffinityMaps[]): AffinityMaps {
 
 /**
  * Calibrates raw score into a meaningful match percentage without min-max stretching weak decks.
+ * Slightly raises the midpoint for items with deeper metadata coverage so enriched titles don't
+ * systematically report inflated percentages relative to unenriched discoveries.
  */
-function scoreToMatchPercent(score: number): number {
-  const sigmoid = 1 / (1 + Math.exp(-(score - 0.85) * 0.62))
+function scoreToMatchPercent(score: number, deepCoverage = 0): number {
+  const midpoint = 0.85 + 0.35 * clamp(deepCoverage, 0, 1)
+  const sigmoid = 1 / (1 + Math.exp(-(score - midpoint) * 0.58))
   return Math.round(clamp(sigmoid * 100, 32, 98))
+}
+
+const DEEP_TRAIT_CAP = 5.2
+const DIVERSITY_RECENCY_WEIGHTS = [1.0, 0.7, 0.45, 0.3]
+
+export function getFranchiseKey(title: string): string {
+  let stem = (title ?? '').trim().toLowerCase()
+  if (!stem) return ''
+  stem = stem.replace(/^(the|a|an)\s+/i, '')
+
+  for (const delim of [':', ' - ', ' – ', ' — ']) {
+    const idx = stem.indexOf(delim)
+    if (idx >= 4) {
+      stem = stem.slice(0, idx)
+      break
+    }
+  }
+
+  let prev = ''
+  while (stem !== prev) {
+    prev = stem
+    stem = stem
+      .replace(/\s+(part|chapter|vol\.?|volume|episode)\s+([0-9]+|[ivx]+)$/i, '')
+      .replace(/\s+([2-9]|[1-9][0-9]+)$/, '')
+      .replace(/\s+(ii|iii|iv|v|vi|vii|viii|ix|x)$/i, '')
+      .trim()
+  }
+
+  stem = stem.replace(/[^a-z0-9]+/g, ' ').trim()
+  return stem.length >= 4 ? stem : ''
+}
+
+interface DiversityMeta {
+  franchiseKey: string
+  directorsLower: Set<string>
+  primaryStudioLower: string
+  canonicalGenres: Set<string>
+}
+
+function getDiversityMeta(item: MediaItem): DiversityMeta {
+  return {
+    franchiseKey: getFranchiseKey(item.title),
+    directorsLower: new Set(
+      (item.directors ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+    ),
+    primaryStudioLower: (item.studios?.[0] ?? '').trim().toLowerCase(),
+    canonicalGenres: new Set((item.genres ?? []).map(canonicalizeGenre).filter(Boolean)),
+  }
+}
+
+function genreJaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let intersection = 0
+  for (const g of a) {
+    if (b.has(g)) intersection += 1
+  }
+  const union = a.size + b.size - intersection
+  return union > 0 ? intersection / union : 0
+}
+
+export function diversifyRankedList<T extends ScoredMediaItem>(
+  items: T[],
+  options: {
+    windowSize?: number
+    lookahead?: number
+    balanceMediaTypes?: boolean
+    maxConsecutiveSameType?: number
+  } = {}
+): T[] {
+  if (items.length <= 2) return [...items]
+
+  const windowSize = options.windowSize ?? 4
+  const lookahead = options.lookahead ?? 12
+  const balanceMediaTypes = options.balanceMediaTypes ?? false
+  const maxConsecutiveSameType = options.maxConsecutiveSameType ?? 3
+
+  const metaByItem = new Map<T, DiversityMeta>()
+  for (const item of items) {
+    metaByItem.set(item, getDiversityMeta(item))
+  }
+
+  const remaining = [...items]
+  const result: T[] = []
+
+  while (remaining.length > 0) {
+    if (result.length === 0) {
+      result.push(remaining.shift()!)
+      continue
+    }
+
+    const windowLen = Math.min(lookahead, remaining.length)
+    const topScore = remaining[0].score
+    let streakType: MediaType | null = null
+    if (balanceMediaTypes && result.length >= maxConsecutiveSameType) {
+      const candidateType = result[result.length - 1].media_type
+      let isStreak = true
+      for (let k = 2; k <= maxConsecutiveSameType; k++) {
+        if (result[result.length - k].media_type !== candidateType) {
+          isStreak = false
+          break
+        }
+      }
+      if (isStreak) {
+        const hasCompetitiveAlt = remaining
+          .slice(0, windowLen)
+          .some((c) => c.media_type !== candidateType && c.score >= topScore - 2.5)
+        if (hasCompetitiveAlt) streakType = candidateType
+      }
+    }
+
+    const recentStart = Math.max(0, result.length - windowSize)
+    let bestIdx = 0
+    let bestVal = -Infinity
+
+    for (let i = 0; i < windowLen; i++) {
+      const candidate = remaining[i]
+      const cMeta = metaByItem.get(candidate)!
+      let penalty = 0
+
+      for (let rIdx = result.length - 1; rIdx >= recentStart; rIdx--) {
+        const dist = result.length - rIdx
+        const rw = DIVERSITY_RECENCY_WEIGHTS[dist - 1] ?? 0.25
+        const rMeta = metaByItem.get(result[rIdx])!
+
+        if (cMeta.franchiseKey && cMeta.franchiseKey === rMeta.franchiseKey) {
+          penalty += 2.4 * rw
+        }
+        if (cMeta.directorsLower.size > 0 && rMeta.directorsLower.size > 0) {
+          for (const d of cMeta.directorsLower) {
+            if (rMeta.directorsLower.has(d)) {
+              penalty += 1.4 * rw
+              break
+            }
+          }
+        }
+        if (
+          dist === 1 &&
+          cMeta.primaryStudioLower &&
+          cMeta.primaryStudioLower === rMeta.primaryStudioLower
+        ) {
+          penalty += 0.35
+        }
+        if (dist <= 2 && cMeta.canonicalGenres.size > 0 && rMeta.canonicalGenres.size > 0) {
+          const j = genreJaccard(cMeta.canonicalGenres, rMeta.canonicalGenres)
+          if (dist === 1) {
+            penalty += j === 1 ? 0.75 : j * 0.4
+          } else if (j === 1) {
+            penalty += 0.35
+          }
+        }
+      }
+
+      if (streakType !== null && candidate.media_type === streakType) {
+        penalty += 1.6
+      }
+
+      const value = candidate.score - penalty
+      if (value > bestVal) {
+        bestVal = value
+        bestIdx = i
+      }
+    }
+
+    result.push(remaining.splice(bestIdx, 1)[0])
+  }
+
+  return result
 }
 
 export function buildRankedDeck(params: {
@@ -898,7 +1154,9 @@ export function buildRankedDeck(params: {
   allSwipes?: SwipeRecord[]
   boostedGenres?: string[]
   includeExplore?: boolean
+  diversify?: boolean
   filters?: DiscoveryFilters
+  nowMs?: number
 }): ScoredMediaItem[] {
   const {
     catalog,
@@ -913,16 +1171,22 @@ export function buildRankedDeck(params: {
     allSwipes = [],
     boostedGenres = [],
     includeExplore = true,
+    diversify = true,
     filters,
+    nowMs = Date.now(),
   } = params
 
-  const nowMs = Date.now()
-
   // Prefer normalized Bayesian lift computed directly from swipes; fall back to tanh-normalized weights
-  const blended =
-    allSwipes.length > 0
-      ? buildBlendedAffinityAndGenreCounts(allSwipes, nowMs).affinity
-      : blendAffinities(memberWeights.map(normalizeLegacyWeights))
+  const stats =
+    allSwipes.length > 0 ? buildBlendedAffinityAndStats(allSwipes, nowMs) : null
+  const blended = stats
+    ? stats.affinity
+    : blendAffinities(memberWeights.map(normalizeLegacyWeights))
+  const genreCounts = stats?.genreCounts ?? {}
+  const decadeCounts = stats?.decadeCounts ?? {}
+  const languageCounts = stats?.languageCounts ?? {}
+  const totalRatedSwipes = stats?.totalRatedSwipes ?? 0
+
   const hasSignals =
     Object.values(blended.genres).some((v) => Math.abs(v) > 0.05) ||
     Object.values(blended.keywords).some((v) => Math.abs(v) > 0.05) ||
@@ -977,6 +1241,10 @@ export function buildRankedDeck(params: {
     const genreContribution = genreAvg * 2.2 + strongVetoPenalty
     score += genreContribution
 
+    // Deep metadata channels are accumulated separately and soft-capped so cached items
+    // with 6 enriched fields cannot systematically bury fresh unenriched discoveries.
+    let rawDeepScore = 0
+
     // 2. Keywords: average of top 3 strongest signals (positive or negative)
     const matchedKeywords: Array<{ k: string; val: number }> = []
     const kwVals: number[] = []
@@ -988,7 +1256,7 @@ export function buildRankedDeck(params: {
     if (kwVals.length > 0) {
       const topKw = kwVals.sort((a, b) => Math.abs(b) - Math.abs(a)).slice(0, 3)
       const kwAvg = topKw.reduce((a, b) => a + b, 0) / topKw.length
-      score += kwAvg * 1.8
+      rawDeepScore += kwAvg * 1.8
     }
 
     // 3. Directors / Creators, Writers, Cast & Studios
@@ -1001,7 +1269,7 @@ export function buildRankedDeck(params: {
         if (val > 0.2) matchedPeople.push({ name: d, val, role: 'director' })
         return val
       })
-      score += (dVals.reduce((a, b) => a + b, 0) / dVals.length) * 2.6
+      rawDeepScore += (dVals.reduce((a, b) => a + b, 0) / dVals.length) * 2.6
     }
 
     const writers = (item.writers ?? []).filter((w) => !directorSet.has(w))
@@ -1012,7 +1280,7 @@ export function buildRankedDeck(params: {
         if (val > 0.2) matchedPeople.push({ name: w, val, role: 'writer' })
         return val
       })
-      score += (wVals.reduce((a, b) => a + b, 0) / wVals.length) * 1.8
+      rawDeepScore += (wVals.reduce((a, b) => a + b, 0) / wVals.length) * 1.8
     }
 
     const cast = (item.cast ?? []).filter((c) => !directorSet.has(c) && !writerSet.has(c))
@@ -1025,7 +1293,7 @@ export function buildRankedDeck(params: {
         })
         .sort((a, b) => Math.abs(b) - Math.abs(a))
         .slice(0, 2)
-      score += (cVals.reduce((a, b) => a + b, 0) / cVals.length) * 1.4
+      rawDeepScore += (cVals.reduce((a, b) => a + b, 0) / cVals.length) * 1.4
     }
 
     const matchedStudios: Array<{ name: string; val: number }> = []
@@ -1039,8 +1307,54 @@ export function buildRankedDeck(params: {
         })
         .filter((val) => val !== 0)
       if (sVals.length > 0) {
-        score += (sVals.reduce((a, b) => a + b, 0) / sVals.length) * 1.5
+        rawDeepScore += (sVals.reduce((a, b) => a + b, 0) / sVals.length) * 1.5
       }
+    }
+
+    // 3b. Active retrieval hint (used only before enrichment populates the matching list)
+    const hint = item.retrieval_hint
+    if (hint?.label) {
+      const labelLower = hint.label.trim().toLowerCase()
+      if (hint.kind === 'person') {
+        const allPeopleLower = new Set(
+          [...directors, ...writers, ...cast].map((p) => p.trim().toLowerCase())
+        )
+        if (!allPeopleLower.has(labelLower)) {
+          const val = blended.people[hint.label] ?? 0
+          rawDeepScore += val * 1.4
+          if (val > 0.2) matchedPeople.push({ name: hint.label, val, role: 'cast' })
+        }
+      } else if (hint.kind === 'studio') {
+        const allStudiosLower = new Set(studios.map((s) => s.trim().toLowerCase()))
+        if (!allStudiosLower.has(labelLower)) {
+          const val = blended.studios[hint.label] ?? 0
+          rawDeepScore += val * 1.3
+          if (val > 0.2) matchedStudios.push({ name: hint.label, val })
+        }
+      } else if (hint.kind === 'keyword') {
+        const allKeywordsLower = new Set(item.keywords.map((k) => k.trim().toLowerCase()))
+        if (!allKeywordsLower.has(labelLower)) {
+          const val = blended.keywords[hint.label] ?? 0
+          rawDeepScore += val * 1.2
+          if (val > 0.2) matchedKeywords.push({ k: hint.label, val })
+        }
+      }
+    }
+
+    const deepContribution =
+      rawDeepScore === 0 ? 0 : DEEP_TRAIT_CAP * Math.tanh(rawDeepScore / DEEP_TRAIT_CAP)
+    score += deepContribution
+
+    const hasDeepMetadata = Boolean(
+      item.enriched ||
+        item.keywords.length > 0 ||
+        directors.length > 0 ||
+        writers.length > 0 ||
+        cast.length > 0 ||
+        studios.length > 0
+    )
+    if (!hasDeepMetadata && !hint && genreAvg > 0.15) {
+      score += Math.min(0.65, genreAvg * 0.45)
     }
 
     // 4. Language & Decade
@@ -1060,7 +1374,7 @@ export function buildRankedDeck(params: {
         ? item.semantic_score
         : 0
     if (semanticScore > 0.55) {
-      score += Math.min(1, (semanticScore - 0.55) / 0.35) * 3.0
+      score += Math.min(1, (semanticScore - 0.55) / 0.35) * 2.5
     }
 
     // 6. Explicit Vibe Picker boost (alias-aware across TMDB movie & TV names)
@@ -1131,10 +1445,13 @@ export function buildRankedDeck(params: {
       reason = 'Fresh standout release'
     }
 
+    const deepCoverage =
+      (hasDeepMetadata ? 0.65 : hint ? 0.25 : 0) + (semanticScore > 0.55 ? 0.35 : 0)
+
     return {
       ...item,
       score,
-      match_percent: scoreToMatchPercent(score),
+      match_percent: scoreToMatchPercent(score, deepCoverage),
       reason,
       matchPartnerCount: isShared && partnerDislikes === 0 ? partnerLikes : 0,
       genreScore: genreAvg,
@@ -1151,59 +1468,135 @@ export function buildRankedDeck(params: {
   ) {
     const coldScore = (i: MediaItem) =>
       (getEffectiveRating(i) - 5.5) * 0.5 + Math.log10(Math.max(1, i.popularity)) * 0.55
-    return scored
-      .sort((a, b) => coldScore(b) - coldScore(a))
-      .map(({ genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...rest }) => rest)
+    const coldSorted = [...scored].sort((a, b) => coldScore(b) - coldScore(a))
+    const ordered = diversify
+      ? diversifyRankedList(
+          coldSorted.map((i) => ({ ...i, score: coldScore(i), _origScore: i.score })),
+          { balanceMediaTypes: filter === 'both' }
+        ).map(({ _origScore, ...rest }) => ({ ...rest, score: _origScore }))
+      : coldSorted
+    return ordered.map(({ genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...rest }) => rest)
   }
 
-  const byScore = [...scored].sort((a, b) => b.score - a.score)
+  const byScoreSorted = [...scored].sort((a, b) => b.score - a.score)
+  const byScore = diversify
+    ? diversifyRankedList(byScoreSorted, { balanceMediaTypes: filter === 'both' })
+    : byScoreSorted
 
   if (!includeExplore) {
     return byScore.map(({ genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...rest }) => rest)
   }
 
-  // Explore/wildcard pool respects negative tastes, partner dislikes, and active genre boosts
-  const wildcardQuality = (i: MediaItem) =>
-    getEffectiveRating(i) * 10 + Math.log10(Math.max(1, i.popularity)) * 4
+  // Explore/wildcard pool respects negative tastes, partner dislikes, and active genre boosts,
+  // using UCB-style novelty bonuses when enough swipe history exists to measure under-exploration.
+  const logN = Math.log(totalRatedSwipes + 2)
+  const wildcardScore = (i: MediaItem) => {
+    const qualityTerm = (getEffectiveRating(i) - 6.0) * 2.2
+    const popBonus = Math.min(0.6, Math.log10(Math.max(1, i.popularity)) * 0.15)
+    let ucb = 0
+    if (totalRatedSwipes >= 6) {
+      const canonGenres = [...new Set((i.genres ?? []).map(canonicalizeGenre).filter(Boolean))]
+      const genreExposure =
+        canonGenres.length > 0
+          ? canonGenres.reduce((sum, g) => sum + (genreCounts[g] ?? 0), 0) / canonGenres.length
+          : 0
+      const decadeExposure = decadeCounts[getDecade(i.release_year)] ?? 0
+      const langExposure = languageCounts[(i.original_language ?? 'en').toLowerCase()] ?? 0
+      ucb =
+        Math.sqrt(logN / (genreExposure + 1)) * 1.4 +
+        Math.sqrt(logN / (decadeExposure + 1)) * 0.6 +
+        Math.sqrt(logN / (langExposure + 1)) * 0.5
+    }
+    return qualityTerm + ucb + popBonus
+  }
+
   const baseQuality = [...scored]
     .filter((i) => i.genreScore >= -0.4 && i.score >= -0.5 && (!isShared || i.partnerDislikes === 0))
-    .sort((a, b) => wildcardQuality(b) - wildcardQuality(a))
+    .sort((a, b) => wildcardScore(b) - wildcardScore(a))
   const boostedQuality =
     boostedGenres.length > 0 ? baseQuality.filter((i) => i.matchesBoost) : []
   const byQuality =
     boostedGenres.length > 0 && boostedQuality.length > 0 ? boostedQuality : baseQuality
 
+  const collidesWithRecent = (candidate: MediaItem, recent: ScoredMediaItem[]): boolean => {
+    const cFranchise = getFranchiseKey(candidate.title)
+    const cDirectors = new Set(
+      (candidate.directors ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+    )
+    for (const r of recent) {
+      if (cFranchise && cFranchise === getFranchiseKey(r.title)) return true
+      if (cDirectors.size > 0 && r.directors?.length) {
+        if (r.directors.some((d) => cDirectors.has(d.trim().toLowerCase()))) return true
+      }
+    }
+    return false
+  }
+
+  const buildWildcardReason = (candidate: ScoredMediaItem): string => {
+    if (candidate.matchPartnerCount && candidate.matchPartnerCount > 0) {
+      return candidate.reason
+    }
+    if (boostedGenres.length > 0 && candidate.reason.startsWith('Boosted:')) {
+      return candidate.reason
+    }
+    if (candidate.consensus_count && candidate.consensus_count > 0) {
+      return candidate.reason
+    }
+    if (totalRatedSwipes >= 6) {
+      const canonGenres = [...new Set((candidate.genres ?? []).map(canonicalizeGenre).filter(Boolean))]
+      const unexploredGenre = canonGenres.find(
+        (g) => (genreCounts[g] ?? 0) <= 2 && getGenreAffinity(blended.genres, g) >= -0.1
+      )
+      if (unexploredGenre) {
+        return `Wildcard · Explore ${unexploredGenre}`
+      }
+      const lang = (candidate.original_language ?? 'en').toLowerCase()
+      if (lang !== 'en' && (languageCounts[lang] ?? 0) <= 1) {
+        return 'Wildcard · Fresh international pick'
+      }
+    }
+    return 'Wildcard discovery pick'
+  }
+
   const result: ScoredMediaItem[] = []
   const used = new Set<string>()
   let sIdx = 0
-  let eIdx = 0
 
   while (result.length < scored.length) {
     const pickExplore = (result.length + 1) % 3 === 0
-    if (pickExplore && eIdx < byQuality.length) {
-      while (eIdx < byQuality.length) {
-        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } = byQuality[eIdx++]
-        const key = `${candidate.media_type}:${candidate.tmdb_id}`
-        if (!used.has(key)) {
-          used.add(key)
-          result.push({
-            ...candidate,
-            isExplore: true,
-            reason:
-              candidate.matchPartnerCount && candidate.matchPartnerCount > 0
-                ? candidate.reason
-                : boostedGenres.length > 0 && candidate.reason.startsWith('Boosted:')
-                  ? candidate.reason
-                  : candidate.consensus_count && candidate.consensus_count > 0
-                    ? candidate.reason
-                    : 'Wildcard discovery pick',
-          })
+    let pickedExplore = false
+    if (pickExplore) {
+      const recent = result.slice(-2)
+      let chosenIdx = -1
+      let fallbackIdx = -1
+      for (let i = 0; i < byQuality.length; i++) {
+        const item = byQuality[i]
+        const key = `${item.media_type}:${item.tmdb_id}`
+        if (used.has(key)) continue
+        if (fallbackIdx < 0) fallbackIdx = i
+        if (!collidesWithRecent(item, recent)) {
+          chosenIdx = i
           break
         }
       }
-    } else {
+      const pickIdx = chosenIdx >= 0 ? chosenIdx : fallbackIdx
+      if (pickIdx >= 0) {
+        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } =
+          byQuality[pickIdx]
+        used.add(`${candidate.media_type}:${candidate.tmdb_id}`)
+        result.push({
+          ...candidate,
+          isExplore: true,
+          reason: buildWildcardReason(candidate),
+        })
+        pickedExplore = true
+      }
+    }
+
+    if (!pickedExplore) {
       while (sIdx < byScore.length) {
-        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } = byScore[sIdx++]
+        const { genreScore: _gs, matchesBoost: _mb, partnerDislikes: _pd, ...candidate } =
+          byScore[sIdx++]
         const key = `${candidate.media_type}:${candidate.tmdb_id}`
         if (!used.has(key)) {
           used.add(key)
@@ -1212,7 +1605,7 @@ export function buildRankedDeck(params: {
         }
       }
     }
-    if (sIdx >= byScore.length && eIdx >= byQuality.length) break
+    if (!pickedExplore && sIdx >= byScore.length) break
   }
 
   return result

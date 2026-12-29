@@ -119,6 +119,11 @@ const DIVERSE_TV_BUCKETS = [
   "80",    // Crime
 ];
 
+interface RetrievalHint {
+  kind: "person" | "studio" | "keyword";
+  label: string;
+}
+
 interface NormalizedItem {
   tmdb_id: number;
   media_type: "movie" | "tv";
@@ -143,6 +148,7 @@ interface NormalizedItem {
   consensus_count?: number;
   recommended_by?: string[];
   semantic_score?: number;
+  retrieval_hint?: RetrievalHint;
 }
 
 interface CacheRow {
@@ -1320,6 +1326,205 @@ async function searchTmdbCatalog(
   return normalized.map((it) => byKey.get(`${it.media_type}:${it.tmdb_id}`) ?? it);
 }
 
+const MAX_LOOKUP_CACHE = 500;
+const personIdCache = new Map<string, number | null>();
+const companyIdCache = new Map<string, number | null>();
+const keywordIdCache = new Map<string, number | null>();
+
+const TV_NETWORK_NAME_TO_ID: Record<string, number> = {
+  netflix: 213,
+  hbo: 49,
+  "hbo max": 3186,
+  max: 3186,
+  "apple tv+": 2552,
+  fx: 88,
+  amc: 174,
+  "bbc one": 4,
+  "bbc two": 332,
+  "bbc three": 3,
+  showtime: 67,
+  hulu: 453,
+  "prime video": 1024,
+  amazon: 1024,
+  "disney+": 2739,
+  starz: 318,
+  "paramount+": 4330,
+  peacock: 3353,
+  "adult swim": 80,
+  "comedy central": 47,
+  syfy: 77,
+  nbc: 6,
+  cbs: 16,
+  abc: 2,
+  fox: 19,
+  "channel 4": 26,
+  itv1: 9,
+  "sky atlantic": 1063,
+  tvn: 866,
+  jtbc: 885,
+  crunchyroll: 1112,
+  "tv tokyo": 98,
+  "fuji tv": 1,
+};
+
+function cacheLookupSet(cache: Map<string, number | null>, key: string, value: number | null) {
+  if (cache.size >= MAX_LOOKUP_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+async function resolveTmdbEntityId(
+  cache: Map<string, number | null>,
+  endpoint: "search/person" | "search/company" | "search/keyword",
+  name: string,
+  readToken?: string,
+  apiKey?: string
+): Promise<number | null> {
+  const cleaned = name.trim();
+  if (!cleaned) return null;
+  const key = cleaned.toLowerCase();
+  if (cache.has(key)) return cache.get(key) ?? null;
+  const results = await tmdbList(endpoint, { query: cleaned, page: "1" }, readToken, apiKey);
+  const exact = results.find((r) => String(r.name ?? "").trim().toLowerCase() === key);
+  const picked = exact ?? results[0];
+  const id = picked && Number.isFinite(Number(picked.id)) && Number(picked.id) > 0 ? Number(picked.id) : null;
+  cacheLookupSet(cache, key, id);
+  return id;
+}
+
+function resolveTmdbPersonId(name: string, readToken?: string, apiKey?: string) {
+  return resolveTmdbEntityId(personIdCache, "search/person", name, readToken, apiKey);
+}
+
+function resolveTmdbCompanyId(name: string, readToken?: string, apiKey?: string) {
+  return resolveTmdbEntityId(companyIdCache, "search/company", name, readToken, apiKey);
+}
+
+function resolveTmdbKeywordId(name: string, readToken?: string, apiKey?: string) {
+  return resolveTmdbEntityId(keywordIdCache, "search/keyword", name, readToken, apiKey);
+}
+
+function parseStringList(raw: unknown, max = 6): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = String(item ?? "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+async function fetchAffinityTraitLane(
+  hint: RetrievalHint,
+  mediaType: "movie" | "tv",
+  lanePage: number,
+  withoutGenresParam: string | undefined,
+  effectiveExcludeGenres: string[],
+  filters: DiscoverFilters | undefined,
+  hasStrictFilters: boolean,
+  hasWatchProviders: boolean,
+  readToken?: string,
+  apiKey?: string
+): Promise<{ items: Array<Record<string, unknown>>; retrievalHint: RetrievalHint }> {
+  const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
+  const page = Math.max(1, lanePage);
+
+  if (hint.kind === "person") {
+    if (mediaType === "tv" && hasWatchProviders) {
+      return { items: [], retrievalHint: hint };
+    }
+    const personId = await resolveTmdbPersonId(hint.label, readToken, apiKey);
+    if (!personId) return { items: [], retrievalHint: hint };
+
+    if (mediaType === "movie") {
+      const params: Record<string, string> = {
+        sort_by: "vote_count.desc",
+        include_adult: "false",
+        "vote_count.gte": hasStrictFilters ? "20" : "50",
+        with_people: String(personId),
+        page: String(page),
+      };
+      if (withoutGenresParam) params.without_genres = withoutGenresParam;
+      applyDiscoverFilters(params, mediaType, filters);
+      const items = await tmdbList(endpoint, params, readToken, apiKey);
+      return { items, retrievalHint: hint };
+    }
+
+    const credits = await tmdbGetJson(`person/${personId}/tv_credits`, {}, readToken, apiKey);
+    const rawCrew = Array.isArray(credits?.crew) ? (credits.crew as Array<Record<string, unknown>>) : [];
+    const rawCast = Array.isArray(credits?.cast) ? (credits.cast as Array<Record<string, unknown>>) : [];
+    const seen = new Set<number>();
+    const combined: Array<Record<string, unknown>> = [];
+    for (const raw of [...rawCrew, ...rawCast]) {
+      const id = Number(raw.id);
+      if (!id || seen.has(id) || !raw.poster_path) continue;
+      seen.add(id);
+      const norm = normalize("tv", raw);
+      if (!matchesServerDiscoverFilters(norm, filters)) continue;
+      if (hasExcludedGenre(norm, effectiveExcludeGenres)) continue;
+      combined.push(raw);
+    }
+    combined.sort((a, b) => {
+      const aVc = typeof a.vote_count === "number" ? a.vote_count : null;
+      const bVc = typeof b.vote_count === "number" ? b.vote_count : null;
+      const aScore = getEffectiveRating(Number(a.vote_average ?? 0), aVc) * 10 + Math.log10(Math.max(1, aVc ?? 1)) * 3;
+      const bScore = getEffectiveRating(Number(b.vote_average ?? 0), bVc) * 10 + Math.log10(Math.max(1, bVc ?? 1)) * 3;
+      return bScore - aScore;
+    });
+    const start = (page - 1) * 15;
+    return { items: combined.slice(start, start + 15), retrievalHint: hint };
+  }
+
+  if (hint.kind === "studio") {
+    const params: Record<string, string> = {
+      sort_by: "vote_count.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "20" : "60",
+      page: String(page),
+    };
+    if (mediaType === "tv") {
+      const networkId = TV_NETWORK_NAME_TO_ID[hint.label.trim().toLowerCase()];
+      if (networkId) {
+        params.with_networks = String(networkId);
+      } else {
+        const companyId = await resolveTmdbCompanyId(hint.label, readToken, apiKey);
+        if (!companyId) return { items: [], retrievalHint: hint };
+        params.with_companies = String(companyId);
+      }
+    } else {
+      const companyId = await resolveTmdbCompanyId(hint.label, readToken, apiKey);
+      if (!companyId) return { items: [], retrievalHint: hint };
+      params.with_companies = String(companyId);
+    }
+    if (withoutGenresParam) params.without_genres = withoutGenresParam;
+    applyDiscoverFilters(params, mediaType, filters);
+    const items = await tmdbList(endpoint, params, readToken, apiKey);
+    return { items, retrievalHint: hint };
+  }
+
+  const keywordId = await resolveTmdbKeywordId(hint.label, readToken, apiKey);
+  if (!keywordId) return { items: [], retrievalHint: hint };
+  const params: Record<string, string> = {
+    sort_by: "vote_count.desc",
+    include_adult: "false",
+    "vote_count.gte": hasStrictFilters ? "20" : "60",
+    with_keywords: String(keywordId),
+    page: String(page),
+  };
+  if (withoutGenresParam) params.without_genres = withoutGenresParam;
+  applyDiscoverFilters(params, mediaType, filters);
+  const items = await tmdbList(endpoint, params, readToken, apiKey);
+  return { items, retrievalHint: hint };
+}
+
 async function fetchPool(
   admin: SupabaseClient | null,
   mediaType: "movie" | "tv",
@@ -1332,8 +1537,12 @@ async function fetchPool(
   readToken?: string,
   apiKey?: string,
   filters?: DiscoverFilters,
-  boostedGenres: string[] = []
-) {
+  boostedGenres: string[] = [],
+  topPeople: string[] = [],
+  topStudios: string[] = [],
+  topKeywords: string[] = [],
+  swipedCount = 0
+): Promise<{ items: NormalizedItem[]; hasMore: boolean }> {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
   const boostedIds = mapGenreIds(mediaType, boostedGenres);
@@ -1351,6 +1560,10 @@ async function fetchPool(
     filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || hasWatchProviders
   );
 
+  // Offset static vote_count/bucket lanes for heavy users while keeping trending popularity at page
+  const catalogDepthOffset =
+    hasStrictFilters || hasExplicitBoost ? 0 : Math.min(12, Math.floor(Math.max(0, swipedCount) / 140));
+
   const basePopularParams: Record<string, string> = {
     sort_by: "popularity.desc",
     include_adult: "false",
@@ -1360,7 +1573,9 @@ async function fetchPool(
   if (withoutGenresParam) basePopularParams.without_genres = withoutGenresParam;
   applyDiscoverFilters(basePopularParams, mediaType, filters);
 
-  const tasks: Array<Promise<{ items: Array<Record<string, unknown>>; fromSeed?: boolean }>> = [
+  const tasks: Array<
+    Promise<{ items: Array<Record<string, unknown>>; fromSeed?: boolean; retrievalHint?: RetrievalHint }>
+  > = [
     tmdbList(endpoint, basePopularParams, readToken, apiKey).then((items) => ({ items })),
   ];
 
@@ -1415,7 +1630,7 @@ async function fetchPool(
       include_adult: "false",
       "vote_count.gte": hasStrictFilters ? "40" : "200",
       with_genres: "10749,35",
-      page: String(page),
+      page: String(page + catalogDepthOffset),
     };
     if (withoutGenresParam) romComParams.without_genres = withoutGenresParam;
     applyDiscoverFilters(romComParams, mediaType, filters);
@@ -1426,7 +1641,7 @@ async function fetchPool(
       include_adult: "false",
       "vote_count.gte": hasStrictFilters ? "30" : "180",
       with_genres: mappedIds.join("|"),
-      page: String(page),
+      page: String(page + catalogDepthOffset),
     };
     if (withoutGenresParam) tunedParams.without_genres = withoutGenresParam;
     applyDiscoverFilters(tunedParams, mediaType, filters);
@@ -1447,11 +1662,54 @@ async function fetchPool(
       include_adult: "false",
       "vote_count.gte": hasStrictFilters ? "30" : "150",
       with_genres: bucket,
-      page: String(Math.max(1, Math.ceil(page / buckets.length))),
+      page: String(Math.max(1, Math.ceil((page + catalogDepthOffset) / buckets.length))),
     };
     if (withoutGenresParam) bucketParams.without_genres = withoutGenresParam;
     applyDiscoverFilters(bucketParams, mediaType, filters);
     tasks.push(tmdbList(endpoint, bucketParams, readToken, apiKey).then((items) => ({ items })));
+
+    // Hidden gems lane: mid-vote-count critically acclaimed titles
+    const hiddenGemParams: Record<string, string> = {
+      sort_by: "vote_average.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "40" : mediaType === "movie" ? "200" : "100",
+      "vote_count.lte": "3500",
+      "vote_average.gte": "7.0",
+      page: String(page + Math.floor(catalogDepthOffset / 2)),
+    };
+    if (mappedIds.length > 0 && page % 2 === 1) {
+      hiddenGemParams.with_genres = mappedIds.join("|");
+    }
+    if (withoutGenresParam) hiddenGemParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(hiddenGemParams, mediaType, filters);
+    tasks.push(tmdbList(endpoint, hiddenGemParams, readToken, apiKey).then((items) => ({ items })));
+
+    // Rotate 1 active affinity trait lane (person / studio / keyword) per page
+    const affinitySlots: RetrievalHint[] = [];
+    const maxTraitLen = Math.max(topPeople.length, topStudios.length, topKeywords.length);
+    for (let i = 0; i < maxTraitLen; i++) {
+      if (i < topPeople.length) affinitySlots.push({ kind: "person", label: topPeople[i] });
+      if (i < topStudios.length) affinitySlots.push({ kind: "studio", label: topStudios[i] });
+      if (i < topKeywords.length) affinitySlots.push({ kind: "keyword", label: topKeywords[i] });
+    }
+    if (affinitySlots.length > 0) {
+      const slot = affinitySlots[(page - 1) % affinitySlots.length];
+      const lanePage = Math.max(1, Math.ceil(page / affinitySlots.length));
+      tasks.push(
+        fetchAffinityTraitLane(
+          slot,
+          mediaType,
+          lanePage,
+          withoutGenresParam,
+          effectiveExcludeGenres,
+          filters,
+          hasStrictFilters,
+          hasWatchProviders,
+          readToken,
+          apiKey
+        )
+      );
+    }
   }
 
   // Rotate through up to 2 seeds per page call for stronger personalization in Discover
@@ -1472,28 +1730,39 @@ async function fetchPool(
   }
 
   const semanticPromise =
-    admin && page <= 3 && !hasWatchProviders
+    admin && page <= 5 && !hasWatchProviders
       ? fetchConsensusSemanticRows(admin, mediaType, memberSeedGroups, seedIds, excludeKeySet, 30)
       : Promise.resolve([]);
 
   const [results, semanticRows] = await Promise.all([Promise.all(tasks), semanticPromise]);
+  let rawCandidateCount = 0;
   const byId = new Map<number, NormalizedItem>();
-  for (const { items, fromSeed } of results) {
+  for (const { items, fromSeed, retrievalHint } of results) {
     for (const raw of items) {
       const id = Number(raw.id);
       if (!id || !raw.poster_path) continue;
+      rawCandidateCount += 1;
+      if (excludeKeySet.has(`${mediaType}:${id}`)) continue;
       const existing = byId.get(id);
       if (existing) {
         if (fromSeed) {
           existing.consensus_count = (existing.consensus_count ?? 0) + 1;
         }
+        if (retrievalHint && !existing.retrieval_hint) {
+          existing.retrieval_hint = retrievalHint;
+        }
         continue;
       }
       const norm = normalize(mediaType, raw);
-      if (fromSeed) {
+      if (fromSeed || retrievalHint) {
         if (!matchesServerDiscoverFilters(norm, filters)) continue;
         if (hasExcludedGenre(norm, effectiveExcludeGenres)) continue;
+      }
+      if (fromSeed) {
         norm.consensus_count = 1;
+      }
+      if (retrievalHint) {
+        norm.retrieval_hint = retrievalHint;
       }
       byId.set(id, norm);
     }
@@ -1502,6 +1771,7 @@ async function fetchPool(
   for (const raw of semanticRows) {
     const id = Number(raw.tmdb_id);
     if (!id || !raw.poster_path) continue;
+    rawCandidateCount += 1;
     if (excludeKeySet.has(`${mediaType}:${id}`)) continue;
     const norm = rowToNormalized(raw);
     if (!matchesServerDiscoverFilters(norm, filters)) continue;
@@ -1521,7 +1791,8 @@ async function fetchPool(
   const list = [...byId.values()];
   // Fire-and-forget cache seed & immediately hydrate any already-enriched titles
   await upsertBasicCacheRows(admin, list);
-  return await hydrateItemsFromCache(admin, mediaType, list);
+  const hydrated = await hydrateItemsFromCache(admin, mediaType, list);
+  return { items: hydrated, hasMore: rawCandidateCount > 0 };
 }
 
 interface SeedInput {
@@ -1540,8 +1811,11 @@ async function fetchForYouPool(
   excludeKeySet: Set<string>,
   readToken?: string,
   apiKey?: string,
-  filters?: DiscoverFilters
-) {
+  filters?: DiscoverFilters,
+  topPeople: string[] = [],
+  topStudios: string[] = [],
+  topKeywords: string[] = []
+): Promise<{ items: NormalizedItem[]; hasMore: boolean }> {
   const endpoint = mediaType === "movie" ? "discover/movie" : "discover/tv";
   const mappedIds = mapGenreIds(mediaType, genres).slice(0, 3);
   const protectedGenres = expandGenreAliases(genres);
@@ -1557,20 +1831,25 @@ async function fetchForYouPool(
     filters?.minYear || filters?.maxYear || filters?.minRuntime || filters?.maxRuntime || filters?.language || filters?.languages?.length || hasWatchProviders
   );
 
-  const limitedSeeds = hasWatchProviders
+  const allValidSeeds = hasWatchProviders
     ? []
-    : seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 10);
+    : seeds.filter((s) => Number.isFinite(s.id) && s.id > 0).slice(0, 24);
+  const batchSize = 10;
+  const seedBatchCount = Math.max(1, Math.ceil(allValidSeeds.length / batchSize));
+  const batchIdx = (page - 1) % seedBatchCount;
+  const tmdbRecPage = Math.min(3, Math.floor((page - 1) / seedBatchCount) + 1);
+  const limitedSeeds = allValidSeeds.slice(batchIdx * batchSize, (batchIdx + 1) * batchSize);
   const nowMs = Date.now();
   const nowIso = new Date().toISOString();
 
-  // Check Supabase media_cache for fresh recommended_ids on page 1 so repeat For You calls skip TMDB
+  // Check Supabase media_cache for fresh recommended_ids on tmdbRecPage === 1 so repeat calls skip TMDB
   const seedCache =
-    admin && page === 1 && limitedSeeds.length > 0
+    admin && tmdbRecPage === 1 && limitedSeeds.length > 0
       ? await fetchCacheRowsByIds(admin, mediaType, limitedSeeds.map((s) => s.id))
       : new Map<number, CacheRow>();
 
   const seedTasks = limitedSeeds.map(async (seed) => {
-    const cachedSeed = page === 1 ? seedCache.get(seed.id) : undefined;
+    const cachedSeed = tmdbRecPage === 1 ? seedCache.get(seed.id) : undefined;
     if (
       cachedSeed &&
       isFresh(cachedSeed.recommendations_updated_at, nowMs) &&
@@ -1587,7 +1866,7 @@ async function fetchForYouPool(
 
     const rawItems = await tmdbList(
       `${mediaType}/${seed.id}/recommendations`,
-      { page: String(Math.min(2, page)) },
+      { page: String(tmdbRecPage) },
       readToken,
       apiKey
     );
@@ -1642,35 +1921,114 @@ async function fetchForYouPool(
     discoverTasks.push(tmdbList(endpoint, fallbackParams, readToken, apiKey));
   }
 
+  // Mid-tier Hidden Gems discover supplement on deeper For You pages
+  if (page >= 2) {
+    const gemParams: Record<string, string> = {
+      sort_by: "vote_average.desc",
+      include_adult: "false",
+      "vote_count.gte": hasStrictFilters ? "40" : "150",
+      "vote_count.lte": "3000",
+      "vote_average.gte": "7.2",
+      page: String(page - 1),
+    };
+    if (mappedIds.length > 0) gemParams.with_genres = mappedIds.join("|");
+    if (withoutGenresParam) gemParams.without_genres = withoutGenresParam;
+    applyDiscoverFilters(gemParams, mediaType, filters);
+    discoverTasks.push(tmdbList(endpoint, gemParams, readToken, apiKey));
+  }
+
+  // Up to 3 active affinity trait lanes (1 person, 1 studio, 1 keyword)
+  const affinityTasks: Array<
+    Promise<{ items: Array<Record<string, unknown>>; retrievalHint: RetrievalHint }>
+  > = [];
+  if (topPeople.length > 0) {
+    const label = topPeople[(page - 1) % topPeople.length];
+    const lanePage = Math.max(1, Math.ceil(page / topPeople.length));
+    affinityTasks.push(
+      fetchAffinityTraitLane(
+        { kind: "person", label },
+        mediaType,
+        lanePage,
+        withoutGenresParam,
+        effectiveExcludeGenres,
+        filters,
+        hasStrictFilters,
+        hasWatchProviders,
+        readToken,
+        apiKey
+      )
+    );
+  }
+  if (topStudios.length > 0) {
+    const label = topStudios[(page - 1) % topStudios.length];
+    const lanePage = Math.max(1, Math.ceil(page / topStudios.length));
+    affinityTasks.push(
+      fetchAffinityTraitLane(
+        { kind: "studio", label },
+        mediaType,
+        lanePage,
+        withoutGenresParam,
+        effectiveExcludeGenres,
+        filters,
+        hasStrictFilters,
+        hasWatchProviders,
+        readToken,
+        apiKey
+      )
+    );
+  }
+  if (topKeywords.length > 0) {
+    const label = topKeywords[(page - 1) % topKeywords.length];
+    const lanePage = Math.max(1, Math.ceil(page / topKeywords.length));
+    affinityTasks.push(
+      fetchAffinityTraitLane(
+        { kind: "keyword", label },
+        mediaType,
+        lanePage,
+        withoutGenresParam,
+        effectiveExcludeGenres,
+        filters,
+        hasStrictFilters,
+        hasWatchProviders,
+        readToken,
+        apiKey
+      )
+    );
+  }
+
   const semanticPromise =
-    admin && page === 1 && !hasWatchProviders
+    admin && page <= 3 && !hasWatchProviders
       ? fetchConsensusSemanticRows(
           admin,
           mediaType,
           memberSeedGroups,
-          limitedSeeds.map((s) => s.id),
+          allValidSeeds.map((s) => s.id),
           excludeKeySet,
           40
         )
       : Promise.resolve([]);
 
-  const [seedResults, discoverResults, semanticRows] = await Promise.all([
+  const [seedResults, discoverResults, affinityResults, semanticRows] = await Promise.all([
     Promise.all(seedTasks),
     Promise.all(discoverTasks),
+    Promise.all(affinityTasks),
     semanticPromise,
   ]);
 
   // Collect all cached IDs we need to hydrate from media_cache in a single bulk query
+  let rawCandidateCount = 0;
   const idsToReadFromCache: number[] = [];
   const newBasicItems: NormalizedItem[] = [];
   const seedRecUpdates: Array<{ id: number; recIds: number[]; exists: boolean; title?: string }> = [];
 
   for (const sr of seedResults) {
     if (sr.fromCache) {
+      rawCandidateCount += sr.cachedIds.length;
       idsToReadFromCache.push(...sr.cachedIds);
     } else if (sr.items.length > 0) {
+      rawCandidateCount += sr.items.length;
       newBasicItems.push(...sr.items);
-      if (page === 1) {
+      if (tmdbRecPage === 1) {
         seedRecUpdates.push({
           id: sr.seed.id,
           recIds: sr.cachedIds.slice(0, 20),
@@ -1686,12 +2044,26 @@ async function fetchForYouPool(
     for (const raw of list) {
       const id = Number(raw.id);
       if (!id || !raw.poster_path) continue;
+      rawCandidateCount += 1;
       discoverItems.push(normalize(mediaType, raw));
     }
   }
   newBasicItems.push(...discoverItems);
 
-  // Persist new basic items + cached seed recommendation IDs (page 1)
+  const affinityItems: NormalizedItem[] = [];
+  for (const { items, retrievalHint } of affinityResults) {
+    for (const raw of items) {
+      const id = Number(raw.id);
+      if (!id || !raw.poster_path) continue;
+      rawCandidateCount += 1;
+      const norm = normalize(mediaType, raw);
+      norm.retrieval_hint = retrievalHint;
+      affinityItems.push(norm);
+    }
+  }
+  newBasicItems.push(...affinityItems);
+
+  // Persist new basic items + cached seed recommendation IDs (tmdbRecPage === 1)
   if (admin) {
     await upsertBasicCacheRows(admin, newBasicItems);
     await Promise.all(
@@ -1762,6 +2134,22 @@ async function fetchForYouPool(
     }
   }
 
+  for (const item of affinityItems) {
+    if (excludeKeySet.has(`${mediaType}:${item.tmdb_id}`)) continue;
+    const existing = byId.get(item.tmdb_id);
+    if (existing) {
+      if (item.retrieval_hint && !existing.retrieval_hint) {
+        existing.retrieval_hint = item.retrieval_hint;
+      }
+      continue;
+    }
+    byId.set(item.tmdb_id, {
+      ...item,
+      consensus_count: 0,
+      recommended_by: [],
+    });
+  }
+
   for (const item of discoverItems) {
     if (excludeKeySet.has(`${mediaType}:${item.tmdb_id}`)) continue;
     if (byId.has(item.tmdb_id)) continue;
@@ -1775,6 +2163,7 @@ async function fetchForYouPool(
   for (const raw of semanticRows as Array<CacheRow & { semantic_score?: number }>) {
     const id = Number(raw.tmdb_id);
     if (!id || !raw.poster_path) continue;
+    rawCandidateCount += 1;
     if (excludeKeySet.has(`${mediaType}:${id}`)) continue;
     const sim = typeof raw.semantic_score === "number" ? Number(raw.semantic_score.toFixed(4)) : 0;
     const existing = byId.get(id);
@@ -1800,17 +2189,20 @@ async function fetchForYouPool(
       const aScore =
         a.consensus_count * 10 +
         (a.semantic_score ?? 0) * 12 +
+        (a.retrieval_hint ? 6 : 0) +
         getEffectiveRating(a.vote_average, a.vote_count) * 1.5;
       const bScore =
         b.consensus_count * 10 +
         (b.semantic_score ?? 0) * 12 +
+        (b.retrieval_hint ? 6 : 0) +
         getEffectiveRating(b.vote_average, b.vote_count) * 1.5;
       return bScore - aScore;
     })
     .slice(0, 70);
 
   // Hydrate ALL candidates with cached keywords, cast, and directors BEFORE returning to the client
-  return await hydrateItemsFromCache(admin, mediaType, top);
+  const hydrated = await hydrateItemsFromCache(admin, mediaType, top);
+  return { items: hydrated, hasMore: rawCandidateCount > 0 };
 }
 
 Deno.serve(async (req: Request) => {
@@ -1874,6 +2266,11 @@ Deno.serve(async (req: Request) => {
 
     const filters = parseDiscoverFilters(body.filters);
 
+    const topPeople = parseStringList(body.topPeople, 6);
+    const topStudios = parseStringList(body.topStudios, 6);
+    const topKeywords = parseStringList(body.topKeywords, 6);
+    const swipedCount = Math.max(0, Math.floor(Number(body.swipedCount ?? 0) || 0));
+
     if (body.action === "for_you") {
       const mediaType = (body.mediaType ?? "both") as "movie" | "tv" | "both";
       const page = Math.max(1, Number(body.page ?? 1));
@@ -1886,18 +2283,19 @@ Deno.serve(async (req: Request) => {
       const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
       const excludeKeySet = new Set(excludeKeys);
 
-      const items = [];
+      const items: NormalizedItem[] = [];
+      let hasMore = false;
       if (mediaType === "movie" || mediaType === "both") {
-        items.push(
-          ...(await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters))
-        );
+        const movieRes = await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords);
+        items.push(...movieRes.items);
+        hasMore = hasMore || movieRes.hasMore;
       }
       if (mediaType === "tv" || mediaType === "both") {
-        items.push(
-          ...(await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters))
-        );
+        const tvRes = await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords);
+        items.push(...tvRes.items);
+        hasMore = hasMore || tvRes.hasMore;
       }
-      return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
+      return new Response(JSON.stringify({ mode: "tmdb", page, hasMore, items }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -1913,14 +2311,19 @@ Deno.serve(async (req: Request) => {
     const memberSeedTv = body.memberSeedTv;
     const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
     const excludeKeySet = new Set(excludeKeys);
-    const items = [];
+    const items: NormalizedItem[] = [];
+    let hasMore = false;
     if (mediaType === "movie" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, boostedGenres)));
+      const movieRes = await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount);
+      items.push(...movieRes.items);
+      hasMore = hasMore || movieRes.hasMore;
     }
     if (mediaType === "tv" || mediaType === "both") {
-      items.push(...(await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, boostedGenres)));
+      const tvRes = await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount);
+      items.push(...tvRes.items);
+      hasMore = hasMore || tvRes.hasMore;
     }
-    return new Response(JSON.stringify({ mode: "tmdb", page, items }), {
+    return new Response(JSON.stringify({ mode: "tmdb", page, hasMore, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
