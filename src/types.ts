@@ -144,6 +144,7 @@ export interface MovieNightFilters {
   mediaType: MediaFilter
   maxRuntime: number | null
   deckSize: number | null
+  genres?: string[]
 }
 
 export interface MovieNightTieBreak {

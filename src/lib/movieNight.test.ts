@@ -9,6 +9,7 @@ import {
   buildRunoffDeck,
   buildTieBreakPlan,
   formatRelativeMovieNightTime,
+  getAvailableMovieNightGenres,
   getQuickSpinFrame,
   getTieBreakFrame,
   getTieBreakStepTimestamps,
@@ -84,6 +85,100 @@ describe('buildRunoffDeck', () => {
       () => 0.2
     )
     expect(deck.length).toBe(2)
+  })
+
+  test('filters by genres when provided and ignores empty/undefined genres', () => {
+    const genreEntries: RunoffEntry[] = [
+      { media: makeItem(1, { genres: ['Sci-Fi', 'Drama'] }), kind: 'both_watchlist' },
+      { media: makeItem(2, { genres: ['Comedy'] }), kind: 'both_watchlist' },
+      { media: makeItem(3, { genres: ['Horror', 'Thriller'] }), kind: 'both_watchlist' },
+      { media: makeItem(4, { genres: [] }), kind: 'both_watchlist' },
+    ]
+
+    expect(
+      buildRunoffDeck(
+        genreEntries,
+        { pool: 'watch_together', mediaType: 'both', maxRuntime: null, deckSize: null },
+        () => 0.5
+      ).length
+    ).toBe(4)
+
+    expect(
+      buildRunoffDeck(
+        genreEntries,
+        { pool: 'watch_together', mediaType: 'both', maxRuntime: null, deckSize: null, genres: [] },
+        () => 0.5
+      ).length
+    ).toBe(4)
+
+    expect(
+      buildRunoffDeck(
+        genreEntries,
+        { pool: 'watch_together', mediaType: 'both', maxRuntime: null, deckSize: null, genres: ['comedy'] },
+        () => 0.5
+      ).map((d) => d.tmdb_id)
+    ).toEqual([2])
+
+    const multi = buildRunoffDeck(
+      genreEntries,
+      {
+        pool: 'watch_together',
+        mediaType: 'both',
+        maxRuntime: null,
+        deckSize: null,
+        genres: ['Sci-Fi', 'Horror'],
+      },
+      () => 0.5
+    )
+    expect(multi.map((d) => d.tmdb_id).sort()).toEqual([1, 3])
+  })
+})
+
+describe('getAvailableMovieNightGenres', () => {
+  const entries: RunoffEntry[] = [
+    { media: makeItem(1, { runtime: 95, genres: ['Drama', 'Sci-Fi', 'drama', '  '] }), kind: 'both_watchlist' },
+    { media: makeItem(2, { runtime: 140, genres: ['Action', 'Drama'] }), kind: 'recommend' },
+    { media: makeItem(3, { runtime: 100, genres: ['Comedy', 'Action'] }), kind: 'both_loved' },
+    { media: makeItem(4, { media_type: 'tv', runtime: 45, genres: ['Sci-Fi', 'Mystery'] }), kind: 'both_watchlist' },
+  ]
+
+  test('counts and sorts genres by frequency descending then alphabetically', () => {
+    const genres = getAvailableMovieNightGenres(entries, {
+      pool: 'all',
+      mediaType: 'both',
+      maxRuntime: null,
+    })
+    expect(genres).toEqual([
+      { name: 'Action', count: 2 },
+      { name: 'Drama', count: 2 },
+      { name: 'Sci-Fi', count: 2 },
+      { name: 'Comedy', count: 1 },
+      { name: 'Mystery', count: 1 },
+    ])
+  })
+
+  test('reacts to pool, mediaType, and maxRuntime filters', () => {
+    expect(
+      getAvailableMovieNightGenres(entries, {
+        pool: 'watch_together',
+        mediaType: 'movie',
+        maxRuntime: 120,
+      })
+    ).toEqual([
+      { name: 'Drama', count: 1 },
+      { name: 'Sci-Fi', count: 1 },
+    ])
+
+    expect(
+      getAvailableMovieNightGenres(entries, {
+        pool: 'watch_together',
+        mediaType: 'tv',
+        maxRuntime: null,
+      })
+    ).toEqual([
+      { name: 'Mystery', count: 1 },
+      { name: 'Sci-Fi', count: 1 },
+    ])
   })
 })
 

@@ -38,25 +38,77 @@ export function shuffleItems<T>(items: T[]): T[] {
   return copy
 }
 
+export interface MovieNightGenreOption {
+  name: string
+  count: number
+}
+
+function matchesBaseMovieNightFilters(
+  entry: RunoffEntry,
+  filters: Pick<MovieNightFilters, 'pool' | 'mediaType' | 'maxRuntime'>
+): boolean {
+  if (
+    filters.pool === 'watch_together' &&
+    entry.kind !== 'both_watchlist' &&
+    entry.kind !== 'recommend'
+  ) {
+    return false
+  }
+  if (filters.mediaType !== 'both' && entry.media.media_type !== filters.mediaType) {
+    return false
+  }
+  if (filters.maxRuntime && entry.media.runtime && entry.media.runtime > filters.maxRuntime) {
+    return false
+  }
+  return true
+}
+
+export function getAvailableMovieNightGenres(
+  entries: RunoffEntry[],
+  filters: Pick<MovieNightFilters, 'pool' | 'mediaType' | 'maxRuntime'>
+): MovieNightGenreOption[] {
+  const counts = new Map<string, MovieNightGenreOption>()
+
+  for (const entry of entries) {
+    if (!matchesBaseMovieNightFilters(entry, filters)) continue
+    const seenForEntry = new Set<string>()
+    for (const raw of entry.media.genres ?? []) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      const lower = trimmed.toLowerCase()
+      if (seenForEntry.has(lower)) continue
+      seenForEntry.add(lower)
+      const existing = counts.get(lower)
+      if (existing) {
+        existing.count += 1
+      } else {
+        counts.set(lower, { name: trimmed, count: 1 })
+      }
+    }
+  }
+
+  return [...counts.values()].sort(
+    (a, b) => b.count - a.count || a.name.localeCompare(b.name)
+  )
+}
+
 export function buildRunoffDeck(
   entries: RunoffEntry[],
   filters: MovieNightFilters,
   rng: () => number = Math.random
 ): MediaItem[] {
+  const selectedGenres =
+    filters.genres && filters.genres.length > 0
+      ? new Set(filters.genres.map((g) => g.trim().toLowerCase()).filter(Boolean))
+      : null
+
   const filtered = entries
     .filter((entry) => {
-      if (
-        filters.pool === 'watch_together' &&
-        entry.kind !== 'both_watchlist' &&
-        entry.kind !== 'recommend'
-      ) {
-        return false
-      }
-      if (filters.mediaType !== 'both' && entry.media.media_type !== filters.mediaType) {
-        return false
-      }
-      if (filters.maxRuntime && entry.media.runtime && entry.media.runtime > filters.maxRuntime) {
-        return false
+      if (!matchesBaseMovieNightFilters(entry, filters)) return false
+      if (selectedGenres && selectedGenres.size > 0) {
+        return (entry.media.genres ?? []).some((g) =>
+          selectedGenres.has(g.trim().toLowerCase())
+        )
       }
       return true
     })

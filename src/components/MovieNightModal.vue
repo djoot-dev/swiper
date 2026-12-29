@@ -4,6 +4,7 @@ import type { RealtimeChannel } from '@supabase/supabase-js'
 import { AnimatePresence, motion } from 'motion-v'
 import {
   Check,
+  ChevronDown,
   Clapperboard,
   Minus,
   RotateCcw,
@@ -37,6 +38,7 @@ import {
   buildQuickSpinPlan,
   buildRunoffDeck,
   buildTieBreakPlan,
+  getAvailableMovieNightGenres,
   getQuickSpinFrame,
   getTieBreakFrame,
   getTopTieCandidates,
@@ -73,7 +75,17 @@ const setupFilters = ref<MovieNightFilters>({
   mediaType: 'both',
   maxRuntime: null,
   deckSize: 15,
+  genres: [],
 })
+
+function applySessionFilters(filters?: Partial<MovieNightFilters> | null) {
+  if (!filters) return
+  setupFilters.value = {
+    ...setupFilters.value,
+    ...filters,
+    genres: Array.isArray(filters.genres) ? [...filters.genres] : [],
+  }
+}
 const creating = ref(false)
 const actionBusy = ref(false)
 const errorMsg = ref('')
@@ -200,6 +212,36 @@ const memberNameById = computed(() => {
     map.set(m.user_id, m.user_id === props.currentUserId ? 'You' : m.display_name?.trim() || 'Member')
   }
   return map
+})
+
+const availableGenres = computed(() =>
+  getAvailableMovieNightGenres(props.matchEntries, setupFilters.value)
+)
+
+const selectedGenres = computed(() => setupFilters.value.genres ?? [])
+
+function toggleGenre(name: string) {
+  const current = setupFilters.value.genres ?? []
+  const exists = current.some((g) => g.toLowerCase() === name.toLowerCase())
+  setupFilters.value.genres = exists
+    ? current.filter((g) => g.toLowerCase() !== name.toLowerCase())
+    : [...current, name]
+}
+
+function clearGenres() {
+  if ((setupFilters.value.genres ?? []).length > 0) {
+    setupFilters.value.genres = []
+  }
+}
+
+watch(availableGenres, (options) => {
+  const current = setupFilters.value.genres ?? []
+  if (current.length === 0) return
+  const validLower = new Set(options.map((o) => o.name.toLowerCase()))
+  const next = current.filter((g) => validLower.has(g.toLowerCase()))
+  if (next.length !== current.length) {
+    setupFilters.value.genres = next
+  }
 })
 
 const setupPreviewCount = computed(
@@ -355,6 +397,40 @@ const phase = computed<'setup' | 'spin' | 'lobby' | 'runoff' | 'results'>(() => 
   return 'runoff'
 })
 
+const setupScrollEl = ref<HTMLElement | null>(null)
+const hasMoreSetupScroll = ref(false)
+
+function updateSetupScrollHint() {
+  const el = setupScrollEl.value
+  if (!el) {
+    hasMoreSetupScroll.value = false
+    return
+  }
+  hasMoreSetupScroll.value = el.scrollHeight - el.scrollTop - el.clientHeight > 6
+}
+
+function scrollSetupDown() {
+  const el = setupScrollEl.value
+  if (!el) return
+  el.scrollBy({ top: Math.max(160, Math.round(el.clientHeight * 0.6)), behavior: 'smooth' })
+}
+
+watch(setupScrollEl, (el, _prev, onCleanup) => {
+  if (!el || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(() => updateSetupScrollHint())
+  observer.observe(el)
+  if (el.firstElementChild) observer.observe(el.firstElementChild)
+  onCleanup(() => observer.disconnect())
+})
+
+watch(
+  [setupScrollEl, setupMode, availableGenres, phase],
+  () => {
+    void nextTick(updateSetupScrollHint)
+  },
+  { immediate: true }
+)
+
 const allFinishedSwiping = computed(() => {
   if (deck.value.length === 0) return false
   return progressByUser.value.length > 0 && progressByUser.value.every((p) => p.count >= deck.value.length)
@@ -381,9 +457,7 @@ watch(
       session.value = next
       if (next.mode === 'spin') {
         setupMode.value = 'spin'
-        if (next.filters) {
-          setupFilters.value = { ...setupFilters.value, ...next.filters }
-        }
+        applySessionFilters(next.filters)
         showSpinResult.value = true
         viewingResults.value = false
         syncQuickSpinFromSession(next, 'init')
@@ -808,9 +882,7 @@ async function loadVotesAndSubscribe(sessionId: string) {
 if (session.value) {
   if (session.value.mode === 'spin') {
     setupMode.value = 'spin'
-    if (session.value.filters) {
-      setupFilters.value = { ...setupFilters.value, ...session.value.filters }
-    }
+    applySessionFilters(session.value.filters)
     showSpinResult.value = true
     syncQuickSpinFromSession(session.value, 'init')
   } else {
@@ -1270,9 +1342,7 @@ function syncQuickSpinFromSession(
     }
     startingQuickSpin.value = false
     session.value = incoming
-    if (incoming.filters) {
-      setupFilters.value = { ...setupFilters.value, ...incoming.filters }
-    }
+    applySessionFilters(incoming.filters)
     emit('sessionChanged', incoming)
     playQuickSpin(spin, incoming.deck ?? [], 0)
     return
@@ -1285,9 +1355,7 @@ function syncQuickSpinFromSession(
         quickSpinPendingDbTimer = null
         if (activeQuickSpinId.value !== spin.id) {
           session.value = incoming
-          if (incoming.filters) {
-            setupFilters.value = { ...setupFilters.value, ...incoming.filters }
-          }
+          applySessionFilters(incoming.filters)
           emit('sessionChanged', incoming)
           playQuickSpin(spin, incoming.deck ?? [], 220)
         }
@@ -1310,9 +1378,7 @@ function syncQuickSpinFromSession(
       : NaN
 
   session.value = incoming
-  if (incoming.filters) {
-    setupFilters.value = { ...setupFilters.value, ...incoming.filters }
-  }
+  applySessionFilters(incoming.filters)
   emit('sessionChanged', incoming)
 
   if (Number.isFinite(endsMs) && approxNow >= endsMs) {
@@ -1566,7 +1632,13 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
     </p>
 
     <!-- PHASE: SETUP -->
-    <div v-if="phase === 'setup'" class="mx-auto flex w-full max-w-md flex-1 flex-col overflow-y-auto px-4 py-5 no-scrollbar">
+    <div v-if="phase === 'setup'" class="mx-auto flex w-full max-w-md flex-1 min-h-0 flex-col overflow-hidden">
+      <div class="relative flex-1 min-h-0">
+        <div
+          ref="setupScrollEl"
+          class="h-full overflow-y-auto px-4 pt-5 pb-7 no-scrollbar"
+          @scroll="updateSetupScrollHint"
+        >
       <!-- Mode Switcher -->
       <div class="mb-5 grid grid-cols-2 gap-2">
         <button
@@ -1736,9 +1808,80 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             </button>
           </div>
         </div>
+
+        <!-- Genre -->
+        <div v-if="availableGenres.length > 0">
+          <div class="mb-2 flex items-center justify-between">
+            <label class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Genre
+            </label>
+            <button
+              v-if="selectedGenres.length > 0"
+              type="button"
+              class="text-[11px] font-semibold text-amber-300 transition hover:text-amber-200"
+              @click="clearGenres"
+            >
+              Clear
+            </button>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              class="rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition"
+              :class="
+                selectedGenres.length === 0
+                  ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="clearGenres"
+            >
+              Any
+            </button>
+            <button
+              v-for="genre in availableGenres"
+              :key="genre.name"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition"
+              :class="
+                selectedGenres.some((g) => g.toLowerCase() === genre.name.toLowerCase())
+                  ? 'border-amber-400/40 bg-amber-400/15 text-amber-200'
+                  : 'border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              "
+              @click="toggleGenre(genre.name)"
+            >
+              <span>{{ genre.name }}</span>
+              <span class="text-[10px] opacity-65 tabular-nums">{{ genre.count }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+        </div>
+
+        <!-- Bottom scroll fade -->
+        <div
+          class="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-zinc-950 via-zinc-950/80 to-transparent transition-opacity duration-200"
+          :class="hasMoreSetupScroll ? 'opacity-100' : 'opacity-0'"
+        />
+
+        <!-- Floating scroll-down pill -->
+        <button
+          type="button"
+          :tabindex="hasMoreSetupScroll ? 0 : -1"
+          aria-label="Scroll down for more options"
+          class="absolute bottom-2 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-zinc-900/90 px-2.5 py-0.5 text-[10px] font-semibold text-zinc-300 shadow-lg backdrop-blur-md transition-all duration-200 hover:border-amber-400/40 hover:text-amber-200"
+          :class="
+            hasMoreSetupScroll
+              ? 'translate-y-0 opacity-100'
+              : 'pointer-events-none translate-y-1 opacity-0'
+          "
+          @click="scrollSetupDown"
+        >
+          <span>More</span>
+          <ChevronDown class="h-3 w-3 text-amber-300" />
+        </button>
       </div>
 
-      <div class="mt-auto pt-6">
+      <div class="shrink-0 border-t border-white/10 bg-zinc-950/90 px-4 pt-3 pb-4 backdrop-blur-md">
         <div
           v-if="!isPersonal && setupMode === 'spin' && members.length > 1"
           class="mb-3 flex flex-wrap items-center justify-center gap-1.5"
@@ -2054,6 +2197,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <p class="mt-1 text-xs text-zinc-400">
           {{ deck.length }} titles queued
           <span v-if="session.filters?.maxRuntime"> · ≤ {{ session.filters.maxRuntime }}m</span>
+          <span v-if="session.filters?.genres?.length"> · {{ session.filters.genres.join(', ') }}</span>
           · {{ session.filters?.pool === 'watch_together' ? 'Watch together' : 'All matches' }}
         </p>
 
