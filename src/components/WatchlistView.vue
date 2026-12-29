@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import {
   Bookmark,
@@ -35,7 +35,10 @@ import {
   pickBannerSessions,
 } from '../lib/movieNight'
 import MediaDetailModal from './MediaDetailModal.vue'
-import MovieNightModal from './MovieNightModal.vue'
+
+const MovieNightModal = defineAsyncComponent(
+  () => import('./MovieNightModal.vue')
+)
 
 const props = defineProps<{
   activeProfile: Profile | null

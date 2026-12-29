@@ -6,6 +6,29 @@ export const applyingUpdate = ref(false)
 
 let waitingWorker: ServiceWorker | null = null
 let registered = false
+let preloadRecoverySetup = false
+
+const PRELOAD_RELOAD_KEY = 'swiper:preload-reload-at'
+const PRELOAD_RELOAD_COOLDOWN_MS = 10_000
+
+function setupPreloadErrorRecovery(): void {
+  if (preloadRecoverySetup || typeof window === 'undefined') return
+  preloadRecoverySetup = true
+
+  window.addEventListener('vite:preloadError', (event) => {
+    try {
+      const lastReloadAt = Number(sessionStorage.getItem(PRELOAD_RELOAD_KEY) || '0')
+      const now = Date.now()
+      if (now - lastReloadAt < PRELOAD_RELOAD_COOLDOWN_MS) return
+      sessionStorage.setItem(PRELOAD_RELOAD_KEY, String(now))
+    } catch {
+      // If sessionStorage is blocked, avoid risking a reload loop
+      return
+    }
+    event.preventDefault()
+    window.location.reload()
+  })
+}
 
 function onWaitingWorker(worker: ServiceWorker) {
   waitingWorker = worker
@@ -23,6 +46,7 @@ export function registerServiceWorker(): void {
     return
   }
   registered = true
+  setupPreloadErrorRecovery()
 
   const hadController = Boolean(navigator.serviceWorker.controller)
   let reloading = false

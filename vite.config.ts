@@ -83,6 +83,31 @@ export default defineConfig({
     __APP_BUILD_ID__: JSON.stringify(buildId),
     __APP_SEMVER__: JSON.stringify(semver),
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-supabase',
+              test: /node_modules[\\/]@supabase[\\/]/,
+              priority: 20,
+            },
+            {
+              name: 'vendor-motion',
+              test: /node_modules[\\/](motion-v|framer-motion|motion-dom|motion-utils)[\\/]/,
+              priority: 15,
+            },
+            {
+              name: 'vendor-vue',
+              test: /node_modules[\\/](vue|@vue)[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     host: true,

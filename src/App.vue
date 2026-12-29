@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Session, RealtimeChannel } from '@supabase/supabase-js'
 import {
   Flame,
@@ -53,13 +53,28 @@ import type {
 } from './types'
 import AuthView from './components/AuthView.vue'
 import SwipeDeck from './components/SwipeDeck.vue'
-import RecommendationsView from './components/RecommendationsView.vue'
-import WatchlistView from './components/WatchlistView.vue'
-import ProfilesView from './components/ProfilesView.vue'
-import MatchModal from './components/MatchModal.vue'
-import VibePickerModal from './components/VibePickerModal.vue'
-import SearchModal from './components/SearchModal.vue'
-import OnboardingModal from './components/OnboardingModal.vue'
+
+const RecommendationsView = defineAsyncComponent(
+  () => import('./components/RecommendationsView.vue')
+)
+const WatchlistView = defineAsyncComponent(
+  () => import('./components/WatchlistView.vue')
+)
+const ProfilesView = defineAsyncComponent(
+  () => import('./components/ProfilesView.vue')
+)
+const MatchModal = defineAsyncComponent(
+  () => import('./components/MatchModal.vue')
+)
+const VibePickerModal = defineAsyncComponent(
+  () => import('./components/VibePickerModal.vue')
+)
+const SearchModal = defineAsyncComponent(
+  () => import('./components/SearchModal.vue')
+)
+const OnboardingModal = defineAsyncComponent(
+  () => import('./components/OnboardingModal.vue')
+)
 
 const DEFAULT_FILTERS: DiscoveryFilters = {
   eras: [],

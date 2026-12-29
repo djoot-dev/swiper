@@ -6,11 +6,15 @@ import type {
   MediaType,
 } from '../types'
 import { supabase } from './supabase'
-import { MOCK_CATALOG } from './mockCatalog'
 import {
   toApiDiscoverFilters as buildApiDiscoverFilters,
   type ApiDiscoverFilters,
 } from './recommender'
+
+async function loadMockCatalog(): Promise<MediaItem[]> {
+  const { MOCK_CATALOG } = await import('./mockCatalog')
+  return MOCK_CATALOG
+}
 
 export type { ApiDiscoverFilters }
 
@@ -130,15 +134,17 @@ export async function fetchMediaCatalog(
     // Gracefully fall back to curated local mock catalog if Edge Function is unavailable
   }
 
+  const items =
+    page === 1
+      ? (await loadMockCatalog()).filter((item) =>
+          mediaType === 'both' ? true : item.media_type === mediaType
+        )
+      : []
+
   return {
     mode: 'mock',
     page: 1,
-    items:
-      page === 1
-        ? MOCK_CATALOG.filter((item) =>
-            mediaType === 'both' ? true : item.media_type === mediaType
-          )
-        : [],
+    items,
   }
 }
 
@@ -213,7 +219,8 @@ export async function searchMediaCatalog(
   }
 
   const q = cleaned.toLowerCase()
-  const items = MOCK_CATALOG.filter((item) => {
+  const mockCatalog = await loadMockCatalog()
+  const items = mockCatalog.filter((item) => {
     if (mediaType !== 'both' && item.media_type !== mediaType) return false
     return (
       item.title.toLowerCase().includes(q) ||
