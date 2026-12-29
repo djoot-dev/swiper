@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
-import type { RealtimeChannel } from '@supabase/supabase-js'
+import { computed, defineAsyncComponent, ref, toRef, watch } from 'vue'
 import { AnimatePresence, motion } from 'motion-v'
 import {
   Bookmark,
-  Clapperboard,
   Heart,
   Users,
   Trash2,
@@ -14,8 +12,6 @@ import {
   Sparkles,
   Search,
   Check,
-  Shuffle,
-  Trophy,
   X,
   ArrowUpDown,
 } from 'lucide-vue-next'
@@ -28,15 +24,17 @@ import type {
   SwipeAction,
   SwipeRecord,
 } from '../types'
-import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
 import {
-  formatRelativeMovieNightTime,
-  isLiveSpinInProgress,
-  isRecentFinishedSession,
-  pickBannerSessions,
-} from '../lib/movieNight'
+  compareLibraryMedia,
+  computeSharedMatches,
+  getMatchKindBadge,
+  passesSearchAndMedia,
+  type LibrarySortBy,
+} from '../lib/libraryMatches'
+import { useMovieNightBanner } from '../composables/useMovieNightBanner'
 import MediaDetailModal from './MediaDetailModal.vue'
+import MovieNightBanner from './watchlist/MovieNightBanner.vue'
 
 const MovieNightModal = defineAsyncComponent(
   () => import('./MovieNightModal.vue')
@@ -75,10 +73,10 @@ watch(
 const matchFilter = ref<'all' | 'watch_together' | 'both_loved'>('all')
 const searchQuery = ref('')
 const mediaFilter = ref<MediaFilter>('both')
-const sortBy = ref<'recent' | 'rating' | 'year' | 'title'>('recent')
+const sortBy = ref<LibrarySortBy>('recent')
 const showSortMenu = ref(false)
 
-const SORT_OPTIONS: Array<{ value: 'recent' | 'rating' | 'year' | 'title'; label: string }> = [
+const SORT_OPTIONS: Array<{ value: LibrarySortBy; label: string }> = [
   { value: 'recent', label: 'Recent' },
   { value: 'rating', label: 'Rating' },
   { value: 'year', label: 'Year' },
@@ -96,222 +94,21 @@ function clearLibraryFilters() {
 }
 
 const selectedMedia = ref<MediaItem | null>(null)
-
-const DISMISSED_MOVIE_NIGHT_KEY = 'swiper_dismissed_movie_night_key'
-
-function readDismissedKey(): string | null {
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage.getItem(DISMISSED_MOVIE_NIGHT_KEY) : null
-  } catch {
-    return null
-  }
-}
-
 const showMovieNight = ref(false)
-const activeMovieNight = ref<MovieNightSession | null>(null)
-const recentFinishedMovieNight = ref<MovieNightSession | null>(null)
-const dismissedFinishedKey = ref<string | null>(readDismissedKey())
 const movieNightInitial = ref<MovieNightSession | null>(null)
-const nowTick = ref(Date.now())
-let movieNightChannel: RealtimeChannel | null = null
-let nowTickTimer: ReturnType<typeof setInterval> | null = null
-let liveSpinEndTimer: ReturnType<typeof setTimeout> | null = null
 
-function scheduleLiveSpinFlip(session: MovieNightSession | null) {
-  if (liveSpinEndTimer) {
-    clearTimeout(liveSpinEndTimer)
-    liveSpinEndTimer = null
-  }
-  if (!session || !isLiveSpinInProgress(session, Date.now()) || !session.spin?.ends_at) return
-  const remainingMs = Date.parse(session.spin.ends_at) - Date.now()
-  if (remainingMs > 0) {
-    liveSpinEndTimer = setTimeout(() => {
-      liveSpinEndTimer = null
-      nowTick.value = Date.now()
-    }, remainingMs + 100)
-  }
-}
-
-function cleanupMovieNightChannel() {
-  if (movieNightChannel) {
-    supabase.removeChannel(movieNightChannel)
-    movieNightChannel = null
-  }
-  if (liveSpinEndTimer) {
-    clearTimeout(liveSpinEndTimer)
-    liveSpinEndTimer = null
-  }
-}
-
-async function syncMovieNightSession() {
-  cleanupMovieNightChannel()
-  const profile = props.activeProfile
-  if (!profile) {
-    activeMovieNight.value = null
-    recentFinishedMovieNight.value = null
-    return
-  }
-
-  nowTick.value = Date.now()
-
-  const { data } = await supabase
-    .from('movie_night_sessions')
-    .select('*')
-    .eq('profile_id', profile.id)
-    .in('status', ['lobby', 'active', 'finished'])
-    .order('updated_at', { ascending: false })
-    .limit(5)
-
-  const rows = (data as MovieNightSession[] | null) ?? []
-  const picked = pickBannerSessions(rows, nowTick.value)
-  activeMovieNight.value = picked.active
-  recentFinishedMovieNight.value = picked.recentFinished
-  scheduleLiveSpinFlip(picked.recentFinished)
-
-  movieNightChannel = supabase
-    .channel(`movie-night-banner:${profile.id}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'movie_night_sessions',
-        filter: `profile_id=eq.${profile.id}`,
-      },
-      (payload) => {
-        nowTick.value = Date.now()
-        if (payload.eventType === 'DELETE') {
-          const oldId = (payload.old as Partial<MovieNightSession>)?.id
-          if (oldId && activeMovieNight.value?.id === oldId) {
-            activeMovieNight.value = null
-          }
-          if (oldId && recentFinishedMovieNight.value?.id === oldId) {
-            recentFinishedMovieNight.value = null
-          }
-          return
-        }
-        const row = payload.new as MovieNightSession
-        if (row.status === 'lobby' || row.status === 'active') {
-          activeMovieNight.value = row
-        } else if (row.status === 'finished') {
-          if (activeMovieNight.value?.id === row.id) {
-            activeMovieNight.value = null
-          }
-          if (isRecentFinishedSession(row, nowTick.value)) {
-            recentFinishedMovieNight.value = row
-            scheduleLiveSpinFlip(row)
-          }
-        } else {
-          if (activeMovieNight.value?.id === row.id) {
-            activeMovieNight.value = null
-          }
-          if (recentFinishedMovieNight.value?.id === row.id) {
-            recentFinishedMovieNight.value = null
-          }
-        }
-      }
-    )
-    .subscribe()
-}
-
-function handleVisibilityChange() {
-  if (document.visibilityState === 'visible') {
-    nowTick.value = Date.now()
-    void syncMovieNightSession()
-  }
-}
-
-document.addEventListener('visibilitychange', handleVisibilityChange)
-nowTickTimer = setInterval(() => {
-  nowTick.value = Date.now()
-}, 60000)
-
-watch(
-  () => props.activeProfile?.id,
-  () => {
-    void syncMovieNightSession()
-  },
-  { immediate: true }
-)
-
-onUnmounted(() => {
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
-  if (nowTickTimer) {
-    clearInterval(nowTickTimer)
-    nowTickTimer = null
-  }
-  cleanupMovieNightChannel()
-})
-
-const visibleRecentFinished = computed<MovieNightSession | null>(() => {
-  if (activeMovieNight.value) return null
-  const recent = recentFinishedMovieNight.value
-  if (!recent) return null
-  if (!isRecentFinishedSession(recent, nowTick.value)) return null
-  const key = `${recent.id}:${recent.updated_at}`
-  if (key === dismissedFinishedKey.value) return null
-  return recent
-})
-
-const isRecentLiveSpin = computed(() =>
-  visibleRecentFinished.value ? isLiveSpinInProgress(visibleRecentFinished.value, nowTick.value) : false
-)
+const {
+  activeMovieNight,
+  visibleRecentFinished,
+  isRecentLiveSpin,
+  nowTick,
+  dismissRecentFinished,
+  onMovieNightSessionChanged,
+} = useMovieNightBanner(toRef(props, 'activeProfile'))
 
 function openMovieNight(initial: MovieNightSession | null) {
   movieNightInitial.value = initial
   showMovieNight.value = true
-}
-
-function openActiveOrNewMovieNight() {
-  openMovieNight(activeMovieNight.value)
-}
-
-function openFinishedMovieNight() {
-  openMovieNight(visibleRecentFinished.value)
-}
-
-function openFreshMovieNight() {
-  openMovieNight(null)
-}
-
-function dismissRecentFinished() {
-  const recent = visibleRecentFinished.value
-  if (!recent) return
-  const key = `${recent.id}:${recent.updated_at}`
-  dismissedFinishedKey.value = key
-  try {
-    localStorage.setItem(DISMISSED_MOVIE_NIGHT_KEY, key)
-  } catch {
-    // localStorage unavailable
-  }
-}
-
-function onMovieNightSessionChanged(next: MovieNightSession | null) {
-  nowTick.value = Date.now()
-  if (!next) {
-    activeMovieNight.value = null
-    return
-  }
-  if (next.status === 'lobby' || next.status === 'active') {
-    activeMovieNight.value = next
-    return
-  }
-  if (next.status === 'finished') {
-    if (activeMovieNight.value?.id === next.id) {
-      activeMovieNight.value = null
-    }
-    if (isRecentFinishedSession(next, nowTick.value)) {
-      recentFinishedMovieNight.value = next
-      scheduleLiveSpinFlip(next)
-    }
-    return
-  }
-  if (activeMovieNight.value?.id === next.id) {
-    activeMovieNight.value = null
-  }
-  if (recentFinishedMovieNight.value?.id === next.id) {
-    recentFinishedMovieNight.value = null
-  }
 }
 
 const memberNameById = computed(() => {
@@ -336,85 +133,11 @@ const watchlist = computed(() =>
 
 const liked = computed(() => props.mySwipes.filter((s) => s.action === 'like'))
 
-type MatchKind = 'both_watchlist' | 'recommend' | 'both_loved'
-
-interface MatchEntry {
-  media: MediaItem
-  matchCount: number
-  kind: MatchKind
-  latestAt: string
-  participants: Array<{ name: string; action: 'like' | 'watchlist' }>
-}
-
-const matches = computed<MatchEntry[]>(() => {
-  if (props.activeProfile?.type !== 'shared') return []
-  const byMedia = new Map<
-    string,
-    {
-      media: MediaItem
-      actions: Map<string, 'like' | 'watchlist'>
-      latestAt: string
-    }
-  >()
-
-  for (const s of props.allSwipes) {
-    if (s.action !== 'like' && s.action !== 'watchlist') continue
-    const key = `${s.media_type}:${s.tmdb_id}`
-    const existing = byMedia.get(key)
-    if (existing) {
-      existing.actions.set(s.user_id, s.action)
-      if (s.updated_at > existing.latestAt) existing.latestAt = s.updated_at
-    } else {
-      byMedia.set(key, {
-        media: s.media_snapshot,
-        actions: new Map([[s.user_id, s.action]]),
-        latestAt: s.updated_at,
-      })
-    }
-  }
-
-  return [...byMedia.values()]
-    .filter((entry) => entry.actions.size >= 2)
-    .map((entry) => {
-      const vals = [...entry.actions.values()]
-      const watchlistCount = vals.filter((a) => a === 'watchlist').length
-      const likeCount = vals.filter((a) => a === 'like').length
-      let kind: MatchKind = 'both_loved'
-      if (watchlistCount === vals.length) kind = 'both_watchlist'
-      else if (watchlistCount >= 1 && likeCount >= 1) kind = 'recommend'
-      const participants = [...entry.actions.entries()].map(([uid, action]) => ({
-        name: uid === props.currentUserId ? 'You' : memberNameById.value.get(uid) ?? 'Member',
-        action,
-      }))
-      return {
-        media: entry.media,
-        matchCount: entry.actions.size,
-        kind,
-        latestAt: entry.latestAt,
-        participants,
-      }
-    })
-    .sort((a, b) => b.latestAt.localeCompare(a.latestAt))
-})
-
-function passesSearchAndMedia(media: MediaItem | undefined): boolean {
-  if (!media) return false
-  if (mediaFilter.value !== 'both' && media.media_type !== mediaFilter.value) return false
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return true
-  return (
-    (media.title ?? '').toLowerCase().includes(q) ||
-    (media.genres ?? []).some((g) => g.toLowerCase().includes(q)) ||
-    (media.directors ?? []).some((d) => d.toLowerCase().includes(q))
-  )
-}
-
-function compareMedia(a: MediaItem, b: MediaItem, aDate: string, bDate: string): number {
-  if (sortBy.value === 'rating') return (b.vote_average ?? 0) - (a.vote_average ?? 0)
-  if (sortBy.value === 'year') return (b.release_year ?? 0) - (a.release_year ?? 0)
-  if (sortBy.value === 'title') return (a.title ?? '').localeCompare(b.title ?? '')
-  return bDate.localeCompare(aDate)
-}
+const matches = computed(() =>
+  props.activeProfile?.type === 'shared'
+    ? computeSharedMatches(props.allSwipes, props.currentUserId, memberNameById.value)
+    : []
+)
 
 const filteredMatches = computed(() => {
   let list = matches.value
@@ -424,15 +147,17 @@ const filteredMatches = computed(() => {
     list = list.filter((m) => m.kind === 'both_loved')
   }
   return list
-    .filter((m) => passesSearchAndMedia(m.media))
-    .sort((a, b) => compareMedia(a.media, b.media, a.latestAt, b.latestAt))
+    .filter((m) => passesSearchAndMedia(m.media, searchQuery.value, mediaFilter.value))
+    .sort((a, b) => compareLibraryMedia(a.media, b.media, a.latestAt, b.latestAt, sortBy.value))
 })
 
 const currentList = computed(() => {
   const base = subTab.value === 'liked' ? liked.value : watchlist.value
   return base
-    .filter((s) => passesSearchAndMedia(s.media_snapshot))
-    .sort((a, b) => compareMedia(a.media_snapshot, b.media_snapshot, a.updated_at, b.updated_at))
+    .filter((s) => passesSearchAndMedia(s.media_snapshot, searchQuery.value, mediaFilter.value))
+    .sort((a, b) =>
+      compareLibraryMedia(a.media_snapshot, b.media_snapshot, a.updated_at, b.updated_at, sortBy.value)
+    )
 })
 
 const personalPoolEntries = computed(() => [
@@ -453,25 +178,6 @@ const showMovieNightButton = computed(() => {
   }
   return movieNightEntries.value.length >= 1
 })
-
-function kindBadge(kind: MatchKind): { label: string; cls: string } {
-  if (kind === 'both_watchlist') {
-    return {
-      label: 'Watch together',
-      cls: 'bg-emerald-500/20 text-emerald-300',
-    }
-  }
-  if (kind === 'recommend') {
-    return {
-      label: 'Partner loved it',
-      cls: 'bg-sky-500/20 text-sky-300',
-    }
-  }
-  return {
-    label: 'Both loved',
-    cls: 'bg-amber-400/20 text-amber-200',
-  }
-}
 
 function markWatched(swipe: SwipeRecord) {
   emit('updateSwipe', swipe.media_snapshot, 'like')
@@ -652,133 +358,22 @@ function onDetailRemove(item: MediaItem) {
     </div>
 
     <!-- Single Movie Night entry point (Matches in shared, Watchlist/Liked in personal) -->
-    <div
+    <MovieNightBanner
       v-if="showMovieNightButton"
-      class="mb-2.5"
-    >
-      <div
-        v-if="visibleRecentFinished && visibleRecentFinished.winner"
-        class="rounded-2xl border p-2.5 transition"
-        :class="
-          isRecentLiveSpin
-            ? 'border-emerald-400/50 bg-emerald-500/15'
-            : 'border-amber-400/35 bg-gradient-to-br from-amber-400/15 via-zinc-900/90 to-zinc-900'
-        "
-      >
-        <div class="mb-2 flex items-center justify-between gap-2">
-          <div class="flex min-w-0 items-center gap-1.5">
-            <span
-              v-if="isRecentLiveSpin"
-              class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200"
-            >
-              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-              Quick Spin live…
-            </span>
-            <span
-              v-else
-              class="inline-flex shrink-0 items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-amber-300"
-            >
-              <Trophy class="h-3 w-3" />
-              Tonight's Pick
-            </span>
-            <span class="truncate text-[10px] text-zinc-400">
-              · {{ visibleRecentFinished.mode === 'spin' ? 'Quick Spin' : 'Runoff' }}
-              <template v-if="formatRelativeMovieNightTime(visibleRecentFinished.updated_at, nowTick)">
-                · {{ formatRelativeMovieNightTime(visibleRecentFinished.updated_at, nowTick) }}
-              </template>
-            </span>
-          </div>
-          <button
-            type="button"
-            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-400 transition hover:bg-white/10 hover:text-white"
-            aria-label="Dismiss pick"
-            @click="dismissRecentFinished"
-          >
-            <X class="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div class="flex items-center gap-2.5">
-          <button
-            type="button"
-            class="h-14 w-10 shrink-0 overflow-hidden rounded-lg bg-zinc-800"
-            @click="selectedMedia = visibleRecentFinished.winner"
-          >
-            <img
-              v-if="posterUrl(visibleRecentFinished.winner.poster_path)"
-              :src="posterUrl(visibleRecentFinished.winner.poster_path)!"
-              :alt="visibleRecentFinished.winner.title"
-              class="h-full w-full object-cover"
-            />
-          </button>
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-bold text-white">
-              {{ visibleRecentFinished.winner.title }}
-            </p>
-            <p class="truncate text-[11px] text-zinc-400">
-              {{ visibleRecentFinished.winner.release_year }}
-              <span v-if="visibleRecentFinished.winner.runtime">
-                · {{ visibleRecentFinished.winner.runtime }}m
-              </span>
-              · ★ {{ Number(visibleRecentFinished.winner.vote_average ?? 0).toFixed(1) }}
-            </p>
-          </div>
-        </div>
-
-        <div class="mt-2.5 grid grid-cols-3 gap-1.5">
-          <button
-            type="button"
-            class="rounded-xl bg-amber-400 py-1.5 text-[11px] font-bold text-zinc-950 transition hover:bg-amber-300"
-            @click="selectedMedia = visibleRecentFinished.winner"
-          >
-            Details
-          </button>
-          <button
-            type="button"
-            class="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-400/35 bg-amber-400/15 py-1.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/25"
-            @click="openFinishedMovieNight"
-          >
-            <Shuffle v-if="visibleRecentFinished.mode === 'spin'" class="h-3 w-3" />
-            <Trophy v-else class="h-3 w-3" />
-            {{
-              visibleRecentFinished.mode === 'spin'
-                ? isRecentLiveSpin
-                  ? 'Watch spin'
-                  : 'Spin again'
-                : 'Results'
-            }}
-          </button>
-          <button
-            type="button"
-            class="rounded-xl border border-white/10 bg-white/5 py-1.5 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/10"
-            @click="openFreshMovieNight"
-          >
-            New
-          </button>
-        </div>
-      </div>
-
-      <button
-        v-else
-        type="button"
-        class="inline-flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition"
-        :class="
-          activeMovieNight
-            ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-            : 'border-amber-400/40 bg-gradient-to-r from-amber-400/20 to-amber-500/15 text-amber-200 hover:from-amber-400/30 hover:to-amber-500/25'
-        "
-        @click="openActiveOrNewMovieNight"
-      >
-        <Clapperboard class="h-3.5 w-3.5 shrink-0" />
-        <span class="truncate">
-          {{ activeMovieNight ? 'Join live Movie Night' : 'Movie Night' }}
-        </span>
-        <span
-          v-if="activeMovieNight"
-          class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400"
-        />
-      </button>
-    </div>
+      :active-movie-night="activeMovieNight"
+      :visible-recent-finished="visibleRecentFinished"
+      :is-recent-live-spin="isRecentLiveSpin"
+      :now-tick="nowTick"
+      :is-shared="activeProfile?.type === 'shared'"
+      :member-count="memberCount"
+      :pool-count="movieNightEntries.length"
+      :sub-tab="subTab"
+      @open-active-or-new="openMovieNight(activeMovieNight)"
+      @open-finished="openMovieNight(visibleRecentFinished)"
+      @open-fresh="openMovieNight(null)"
+      @dismiss-finished="dismissRecentFinished"
+      @select-media="(m) => (selectedMedia = m)"
+    />
 
     <!-- Film / TV + Match Rule Filter Chips -->
     <div class="mb-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -893,9 +488,9 @@ function onDetailRemove(item: MediaItem) {
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
                   class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  :class="kindBadge(entry.kind).cls"
+                  :class="getMatchKindBadge(entry.kind).cls"
                 >
-                  {{ kindBadge(entry.kind).label }}
+                  {{ getMatchKindBadge(entry.kind).label }}
                 </span>
                 <span
                   v-if="memberCount >= 3"
