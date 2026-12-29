@@ -9,6 +9,14 @@ const corsHeaders = {
 
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
+function runInBackground(task: Promise<unknown>) {
+  const safe = task.catch(() => {});
+  const edgeRuntime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  if (edgeRuntime?.waitUntil) {
+    edgeRuntime.waitUntil(safe);
+  }
+}
+
 const GENRES: Record<number, string> = {
   28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy", 80: "Crime",
   99: "Documentary", 18: "Drama", 10751: "Family", 14: "Fantasy", 36: "History",
@@ -1790,7 +1798,7 @@ async function fetchPool(
 
   const list = [...byId.values()];
   // Fire-and-forget cache seed & immediately hydrate any already-enriched titles
-  await upsertBasicCacheRows(admin, list);
+  runInBackground(upsertBasicCacheRows(admin, list));
   const hydrated = await hydrateItemsFromCache(admin, mediaType, list);
   return { items: hydrated, hasMore: rawCandidateCount > 0 };
 }
@@ -2063,37 +2071,41 @@ async function fetchForYouPool(
   }
   newBasicItems.push(...affinityItems);
 
-  // Persist new basic items + cached seed recommendation IDs (tmdbRecPage === 1)
-  if (admin) {
-    await upsertBasicCacheRows(admin, newBasicItems);
-    await Promise.all(
-      seedRecUpdates.map(async (u) => {
-        const { data: updatedRows } = await admin
-          .from("media_cache")
-          .update({
-            recommended_ids: u.recIds,
-            recommendations_updated_at: nowIso,
-            updated_at: nowIso,
-          })
-          .eq("media_type", mediaType)
-          .eq("tmdb_id", u.id)
-          .select("tmdb_id");
+  // Persist new basic items + cached seed recommendation IDs (tmdbRecPage === 1) without blocking response
+  if (admin && (newBasicItems.length > 0 || seedRecUpdates.length > 0)) {
+    runInBackground(
+      (async () => {
+        await upsertBasicCacheRows(admin, newBasicItems);
+        await Promise.all(
+          seedRecUpdates.map(async (u) => {
+            const { data: updatedRows } = await admin
+              .from("media_cache")
+              .update({
+                recommended_ids: u.recIds,
+                recommendations_updated_at: nowIso,
+                updated_at: nowIso,
+              })
+              .eq("media_type", mediaType)
+              .eq("tmdb_id", u.id)
+              .select("tmdb_id");
 
-        if (!updatedRows || updatedRows.length === 0) {
-          await admin.from("media_cache").upsert(
-            {
-              media_type: mediaType,
-              tmdb_id: u.id,
-              title: u.title || "Untitled",
-              recommended_ids: u.recIds,
-              recommendations_updated_at: nowIso,
-              raw_source: "tmdb",
-              updated_at: nowIso,
-            },
-            { onConflict: "media_type,tmdb_id", ignoreDuplicates: true }
-          );
-        }
-      })
+            if (!updatedRows || updatedRows.length === 0) {
+              await admin.from("media_cache").upsert(
+                {
+                  media_type: mediaType,
+                  tmdb_id: u.id,
+                  title: u.title || "Untitled",
+                  recommended_ids: u.recIds,
+                  recommendations_updated_at: nowIso,
+                  raw_source: "tmdb",
+                  updated_at: nowIso,
+                },
+                { onConflict: "media_type,tmdb_id", ignoreDuplicates: true }
+              );
+            }
+          })
+        );
+      })()
     );
   }
 
@@ -2283,17 +2295,23 @@ Deno.serve(async (req: Request) => {
       const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
       const excludeKeySet = new Set(excludeKeys);
 
-      const items: NormalizedItem[] = [];
-      let hasMore = false;
+      const poolTasks: Array<Promise<{ items: NormalizedItem[]; hasMore: boolean }>> = [];
       if (mediaType === "movie" || mediaType === "both") {
-        const movieRes = await fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords);
-        items.push(...movieRes.items);
-        hasMore = hasMore || movieRes.hasMore;
+        poolTasks.push(
+          fetchForYouPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords)
+        );
       }
       if (mediaType === "tv" || mediaType === "both") {
-        const tvRes = await fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords);
-        items.push(...tvRes.items);
-        hasMore = hasMore || tvRes.hasMore;
+        poolTasks.push(
+          fetchForYouPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, topPeople, topStudios, topKeywords)
+        );
+      }
+      const poolResults = await Promise.all(poolTasks);
+      const items: NormalizedItem[] = [];
+      let hasMore = false;
+      for (const res of poolResults) {
+        items.push(...res.items);
+        hasMore = hasMore || res.hasMore;
       }
       return new Response(JSON.stringify({ mode: "tmdb", page, hasMore, items }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -2311,17 +2329,23 @@ Deno.serve(async (req: Request) => {
     const memberSeedTv = body.memberSeedTv;
     const excludeKeys = Array.isArray(body.excludeKeys) ? (body.excludeKeys as string[]).slice(0, 2500) : [];
     const excludeKeySet = new Set(excludeKeys);
-    const items: NormalizedItem[] = [];
-    let hasMore = false;
+    const poolTasks: Array<Promise<{ items: NormalizedItem[]; hasMore: boolean }>> = [];
     if (mediaType === "movie" || mediaType === "both") {
-      const movieRes = await fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount);
-      items.push(...movieRes.items);
-      hasMore = hasMore || movieRes.hasMore;
+      poolTasks.push(
+        fetchPool(admin, "movie", page, genres, excludeGenres, seedMovies, memberSeedMovies, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount)
+      );
     }
     if (mediaType === "tv" || mediaType === "both") {
-      const tvRes = await fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount);
-      items.push(...tvRes.items);
-      hasMore = hasMore || tvRes.hasMore;
+      poolTasks.push(
+        fetchPool(admin, "tv", page, genres, excludeGenres, seedTv, memberSeedTv, excludeKeySet, readToken, apiKey, filters, boostedGenres, topPeople, topStudios, topKeywords, swipedCount)
+      );
+    }
+    const poolResults = await Promise.all(poolTasks);
+    const items: NormalizedItem[] = [];
+    let hasMore = false;
+    for (const res of poolResults) {
+      items.push(...res.items);
+      hasMore = hasMore || res.hasMore;
     }
     return new Response(JSON.stringify({ mode: "tmdb", page, hasMore, items }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },

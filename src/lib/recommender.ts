@@ -328,10 +328,38 @@ function addRawCounts(target: Record<string, number>, stats: Record<string, Trai
   }
 }
 
+interface AffinityCacheEntry {
+  nowBucket: number
+  length: number
+  firstSig: string
+  lastSig: string
+  stats: BlendedAffinityStats
+}
+
+const affinityCache = new WeakMap<SwipeRecord[], AffinityCacheEntry>()
+
+function swipeSig(s: SwipeRecord | undefined): string {
+  return s ? `${s.id}:${s.action}:${s.updated_at || s.created_at}` : ''
+}
+
 function buildBlendedAffinityAndStats(
   swipes: SwipeRecord[],
   nowMs: number
 ): BlendedAffinityStats {
+  const nowBucket = Math.floor(nowMs / 60_000)
+  const firstSig = swipeSig(swipes[0])
+  const lastSig = swipeSig(swipes[swipes.length - 1])
+  const cached = affinityCache.get(swipes)
+  if (
+    cached &&
+    cached.nowBucket === nowBucket &&
+    cached.length === swipes.length &&
+    cached.firstSig === firstSig &&
+    cached.lastSig === lastSig
+  ) {
+    return cached.stats
+  }
+
   const byUser = new Map<string, SwipeRecord[]>()
   for (const s of swipes) {
     const list = byUser.get(s.user_id)
@@ -361,7 +389,7 @@ function buildBlendedAffinityAndStats(
     totalRatedSwipes += res.ratedCount
   }
 
-  return {
+  const stats: BlendedAffinityStats = {
     affinity: blendAffinities(profiles),
     genreCounts,
     decadeCounts,
@@ -371,6 +399,14 @@ function buildBlendedAffinityAndStats(
     keywordCounts,
     totalRatedSwipes,
   }
+  affinityCache.set(swipes, {
+    nowBucket,
+    length: swipes.length,
+    firstSig,
+    lastSig,
+    stats,
+  })
+  return stats
 }
 
 export interface TasteSummary {
