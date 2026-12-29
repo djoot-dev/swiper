@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { AnimatePresence } from 'motion-v'
 import {
   Sparkles,
   Star,
@@ -10,6 +11,8 @@ import {
   Flame,
   Loader2,
   RefreshCw,
+  Bookmark,
+  Heart,
 } from 'lucide-vue-next'
 import type {
   MediaItem,
@@ -66,6 +69,9 @@ const topPicks = computed(() =>
     .filter((i) => !i.isExplore)
     .slice(0, 10)
 )
+
+const spotlightPick = computed(() => topPicks.value[0] ?? null)
+const gridPicks = computed(() => topPicks.value.slice(1))
 
 const consensusPicks = computed(() => {
   const topIds = new Set(
@@ -142,20 +148,21 @@ function act(item: MediaItem, action: SwipeAction) {
     <div v-if="loading || !activeProfile" class="space-y-6">
       <div class="flex items-end justify-between">
         <div class="space-y-2">
-          <div class="h-3 w-28 animate-pulse rounded bg-amber-400/15" />
-          <div class="h-6 w-36 animate-pulse rounded-lg bg-white/10" />
+          <div class="skeleton-shimmer h-3 w-28 rounded" />
+          <div class="skeleton-shimmer h-6 w-36 rounded-lg" />
         </div>
-        <div class="h-7 w-7 animate-pulse rounded-full bg-white/10" />
+        <div class="skeleton-shimmer h-7 w-7 rounded-full" />
       </div>
+      <div class="skeleton-shimmer aspect-[16/10] w-full rounded-3xl" />
       <div class="grid grid-cols-2 gap-3">
         <div
-          v-for="n in 6"
+          v-for="n in 4"
           :key="n"
           class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80"
         >
-          <div class="aspect-[2/3] w-full animate-pulse bg-white/[0.06]" />
+          <div class="skeleton-shimmer aspect-[2/3] w-full" />
           <div class="p-2.5">
-            <div class="h-2.5 w-3/4 animate-pulse rounded bg-white/10" />
+            <div class="skeleton-shimmer h-2.5 w-3/4 rounded" />
           </div>
         </div>
       </div>
@@ -234,15 +241,18 @@ function act(item: MediaItem, action: SwipeAction) {
       </div>
 
       <!-- Initial picks skeleton -->
-      <div v-if="deck.length === 0 && loadingMore" class="grid grid-cols-2 gap-3">
-        <div
-          v-for="n in 6"
-          :key="n"
-          class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80"
-        >
-          <div class="aspect-[2/3] w-full animate-pulse bg-white/[0.06]" />
-          <div class="p-2.5">
-            <div class="h-2.5 w-3/4 animate-pulse rounded bg-white/10" />
+      <div v-if="deck.length === 0 && loadingMore" class="space-y-3">
+        <div class="skeleton-shimmer aspect-[16/10] w-full rounded-3xl" />
+        <div class="grid grid-cols-2 gap-3">
+          <div
+            v-for="n in 4"
+            :key="n"
+            class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80"
+          >
+            <div class="skeleton-shimmer aspect-[2/3] w-full" />
+            <div class="p-2.5">
+              <div class="skeleton-shimmer h-2.5 w-3/4 rounded" />
+            </div>
           </div>
         </div>
       </div>
@@ -268,83 +278,187 @@ function act(item: MediaItem, action: SwipeAction) {
         </button>
       </div>
 
-      <!-- Top Picks 2-column grid -->
-      <div v-else class="grid grid-cols-2 gap-3">
-        <button
-          v-for="item in topPicks"
-          :key="`${item.media_type}:${item.tmdb_id}`"
-          type="button"
-          class="group relative flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80 text-left transition active:scale-[0.98]"
-          @click="selected = item"
+      <!-- Spotlight Hero + 2-column grid -->
+      <div v-else class="space-y-3">
+        <div
+          v-if="spotlightPick"
+          class="surface-glass group relative overflow-hidden rounded-3xl border border-amber-400/25 bg-zinc-900/90 shadow-xl shadow-black/50"
         >
-          <div
-            class="relative aspect-[2/3] w-full overflow-hidden"
-            :style="{
-              background: `linear-gradient(155deg, ${item.accent ?? '#4f46e5'}, #09090b)`,
-            }"
+          <button
+            type="button"
+            class="block w-full text-left"
+            @click="selected = spotlightPick"
           >
-            <img
-              v-if="posterUrl(item.poster_path)"
-              :src="posterUrl(item.poster_path)!"
-              :alt="item.title"
-              referrerpolicy="no-referrer"
-              loading="lazy"
-              class="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-            />
             <div
-              v-else
-              class="flex h-full w-full items-center justify-center text-white/40"
+              class="relative aspect-[16/10] w-full overflow-hidden"
+              :style="{
+                background: `linear-gradient(155deg, ${spotlightPick.accent ?? '#4f46e5'}, #09090b)`,
+              }"
             >
-              <Tv v-if="item.media_type === 'tv'" class="h-8 w-8" />
-              <Film v-else class="h-8 w-8" />
-            </div>
-
-            <div
-              class="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-zinc-950 via-zinc-950/60 to-transparent"
-            />
-
-            <!-- Match % badge -->
-            <span
-              class="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-zinc-950/80 px-2 py-0.5 text-[10px] font-bold backdrop-blur-md"
-              :class="
-                item.matchPartnerCount && item.matchPartnerCount > 0
-                  ? 'text-emerald-300'
-                  : 'text-amber-300'
-              "
-            >
-              <Users
-                v-if="item.matchPartnerCount && item.matchPartnerCount > 0"
-                class="h-2.5 w-2.5"
+              <img
+                v-if="posterUrl(spotlightPick.backdrop_path ?? spotlightPick.poster_path)"
+                :src="posterUrl(spotlightPick.backdrop_path ?? spotlightPick.poster_path)!"
+                :alt="spotlightPick.title"
+                referrerpolicy="no-referrer"
+                class="h-full w-full object-cover transition duration-500 group-hover:scale-105"
               />
-              {{ matchPercent(item) }}% match
-            </span>
+              <div
+                class="pointer-events-none absolute inset-0 bg-gradient-to-t from-zinc-950 via-zinc-950/50 to-black/25"
+              />
 
-            <!-- Rating badge -->
-            <span
-              class="absolute right-2 top-2 inline-flex items-center gap-0.5 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 backdrop-blur-md"
-            >
-              <Star class="h-2.5 w-2.5 fill-amber-300" />
-              {{ item.vote_average.toFixed(1) }}
-            </span>
+              <div class="absolute left-3 right-3 top-3 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full bg-amber-400 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-zinc-950 shadow"
+                  >
+                    <Sparkles class="h-2.5 w-2.5" />
+                    #1 Pick
+                  </span>
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full bg-zinc-950/80 px-2 py-0.5 text-[10px] font-bold tabular-nums backdrop-blur-md"
+                    :class="
+                      spotlightPick.matchPartnerCount && spotlightPick.matchPartnerCount > 0
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    "
+                  >
+                    <Users
+                      v-if="spotlightPick.matchPartnerCount && spotlightPick.matchPartnerCount > 0"
+                      class="h-2.5 w-2.5"
+                    />
+                    {{ matchPercent(spotlightPick) }}% match
+                  </span>
+                </div>
+                <span
+                  class="inline-flex items-center gap-0.5 rounded-full bg-zinc-950/80 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-amber-300 backdrop-blur-md"
+                >
+                  <Star class="h-2.5 w-2.5 fill-amber-300" />
+                  {{ spotlightPick.vote_average.toFixed(1) }}
+                </span>
+              </div>
 
-            <!-- Title overlay -->
-            <div class="absolute inset-x-0 bottom-0 p-2.5">
-              <h3 class="line-clamp-2 text-[13px] font-bold leading-tight text-white">
-                {{ item.title }}
-              </h3>
-              <p class="mt-0.5 truncate text-[10px] text-zinc-300">
-                {{ item.release_year }} ·
-                {{ item.media_type === 'tv' ? 'TV' : 'Film' }}
-              </p>
+              <div class="absolute inset-x-0 bottom-0 p-3.5">
+                <h3 class="line-clamp-1 text-lg font-bold leading-tight text-white">
+                  {{ spotlightPick.title }}
+                </h3>
+                <p class="mt-0.5 flex items-center gap-1.5 text-[11px] tabular-nums text-zinc-300">
+                  <span>{{ spotlightPick.release_year }}</span>
+                  <span>·</span>
+                  <span>{{ spotlightPick.media_type === 'tv' ? 'Series' : 'Movie' }}</span>
+                  <template v-if="spotlightPick.runtime">
+                    <span>·</span>
+                    <span>{{ spotlightPick.runtime }}m</span>
+                  </template>
+                </p>
+                <p class="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-300/90">
+                  {{ spotlightPick.overview }}
+                </p>
+              </div>
+            </div>
+          </button>
+
+          <div class="flex items-center justify-between gap-2 border-t border-white/[0.06] bg-zinc-950/70 px-3.5 py-2.5">
+            <span class="min-w-0 truncate text-[11px] font-medium text-amber-200/90">
+              {{ spotlightPick.reason }}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/25 active:scale-95"
+                @click="act(spotlightPick, 'watchlist')"
+              >
+                <Bookmark class="h-3 w-3" />
+                Save
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 active:scale-95"
+                @click="act(spotlightPick, 'like')"
+              >
+                <Heart class="h-3 w-3" />
+                Like
+              </button>
             </div>
           </div>
+        </div>
 
-          <div class="flex items-center justify-between gap-1 px-2.5 py-2">
-            <span class="truncate text-[10px] text-zinc-400">
-              {{ item.reason }}
-            </span>
-          </div>
-        </button>
+        <div class="grid grid-cols-2 gap-3">
+          <button
+            v-for="item in gridPicks"
+            :key="`${item.media_type}:${item.tmdb_id}`"
+            type="button"
+            class="surface-glass group relative flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80 text-left transition active:scale-[0.98]"
+            @click="selected = item"
+          >
+            <div
+              class="relative aspect-[2/3] w-full overflow-hidden"
+              :style="{
+                background: `linear-gradient(155deg, ${item.accent ?? '#4f46e5'}, #09090b)`,
+              }"
+            >
+              <img
+                v-if="posterUrl(item.poster_path)"
+                :src="posterUrl(item.poster_path)!"
+                :alt="item.title"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+                class="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+              />
+              <div
+                v-else
+                class="flex h-full w-full items-center justify-center text-white/40"
+              >
+                <Tv v-if="item.media_type === 'tv'" class="h-8 w-8" />
+                <Film v-else class="h-8 w-8" />
+              </div>
+
+              <div
+                class="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-zinc-950 via-zinc-950/60 to-transparent"
+              />
+
+              <!-- Match % badge -->
+              <span
+                class="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-zinc-950/80 px-2 py-0.5 text-[10px] font-bold tabular-nums backdrop-blur-md"
+                :class="
+                  item.matchPartnerCount && item.matchPartnerCount > 0
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                "
+              >
+                <Users
+                  v-if="item.matchPartnerCount && item.matchPartnerCount > 0"
+                  class="h-2.5 w-2.5"
+                />
+                {{ matchPercent(item) }}% match
+              </span>
+
+              <!-- Rating badge -->
+              <span
+                class="absolute right-2 top-2 inline-flex items-center gap-0.5 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-amber-300 backdrop-blur-md"
+              >
+                <Star class="h-2.5 w-2.5 fill-amber-300" />
+                {{ item.vote_average.toFixed(1) }}
+              </span>
+
+              <!-- Title overlay -->
+              <div class="absolute inset-x-0 bottom-0 p-2.5">
+                <h3 class="line-clamp-2 text-[13px] font-bold leading-tight text-white">
+                  {{ item.title }}
+                </h3>
+                <p class="mt-0.5 truncate text-[10px] tabular-nums text-zinc-300">
+                  {{ item.release_year }} ·
+                  {{ item.media_type === 'tv' ? 'TV' : 'Film' }}
+                </p>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-1 px-2.5 py-2">
+              <span class="truncate text-[10px] text-zinc-400">
+                {{ item.reason }}
+              </span>
+            </div>
+          </button>
+        </div>
       </div>
 
       <!-- Seed Consensus Shelf -->
@@ -352,12 +466,12 @@ function act(item: MediaItem, action: SwipeAction) {
         <h3 class="text-sm font-bold text-white">
           Picked from <span class="text-amber-400">your favorites</span>
         </h3>
-        <div class="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
+        <div class="edge-fade-r -mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
           <button
             v-for="item in consensusPicks"
             :key="`${item.media_type}:${item.tmdb_id}`"
             type="button"
-            class="w-[128px] shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
+            class="surface-glass w-[128px] shrink-0 snap-start overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
             @click="selected = item"
           >
             <div
@@ -401,12 +515,12 @@ function act(item: MediaItem, action: SwipeAction) {
         <h3 class="text-sm font-bold text-white">
           Because you like <span class="text-amber-400">{{ shelf.genre }}</span>
         </h3>
-        <div class="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
+        <div class="edge-fade-r -mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
           <button
             v-for="item in shelf.items"
             :key="`${item.media_type}:${item.tmdb_id}`"
             type="button"
-            class="w-[128px] shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
+            class="surface-glass w-[128px] shrink-0 snap-start overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
             @click="selected = item"
           >
             <div
@@ -444,12 +558,12 @@ function act(item: MediaItem, action: SwipeAction) {
       <!-- Wildcard Gems -->
       <section v-if="wildcardPicks.length > 0" class="space-y-2.5">
         <h3 class="text-sm font-bold text-white">Wildcard Gems</h3>
-        <div class="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
+        <div class="edge-fade-r -mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
           <button
             v-for="item in wildcardPicks"
             :key="`${item.media_type}:${item.tmdb_id}`"
             type="button"
-            class="w-[128px] shrink-0 overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
+            class="surface-glass w-[128px] shrink-0 snap-start overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/70 text-left transition active:scale-[0.97]"
             @click="selected = item"
           >
             <div
@@ -499,11 +613,13 @@ function act(item: MediaItem, action: SwipeAction) {
     </div>
 
     <!-- Detail & Quick Action Modal -->
-    <MediaDetailModal
-      v-if="selected"
-      :item="selected"
-      @close="selected = null"
-      @action="act"
-    />
+    <AnimatePresence>
+      <MediaDetailModal
+        v-if="selected"
+        :item="selected"
+        @close="selected = null"
+        @action="act"
+      />
+    </AnimatePresence>
   </div>
 </template>

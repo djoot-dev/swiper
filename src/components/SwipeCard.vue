@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { motion } from 'motion-v'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   Star,
   Clock,
@@ -9,64 +9,58 @@ import {
   Film,
   Users,
   Info,
-  X,
-  Play,
-  ExternalLink,
-  Loader2,
 } from 'lucide-vue-next'
-import type { MediaDetails, ScoredMediaItem, SwipeAction } from '../types'
-import { fetchMediaDetails, posterUrl, providerLogoUrl } from '../lib/tmdb'
+import type { MediaItem, ScoredMediaItem, SwipeAction } from '../types'
+import { posterUrl } from '../lib/tmdb'
+import { hapticConfirm, hapticTick } from '../lib/haptics'
+import MediaDetailModal from './MediaDetailModal.vue'
 
-const props = defineProps<{
-  item: ScoredMediaItem
-  isTop: boolean
-  stackIndex: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    item: ScoredMediaItem
+    isTop: boolean
+    stackIndex: number
+    topDragProgress?: number
+    programmaticAction?: SwipeAction | null
+  }>(),
+  {
+    topDragProgress: 0,
+    programmaticAction: null,
+  }
+)
 
 const emit = defineEmits<{
   (e: 'swipe', action: SwipeAction): void
+  (e: 'dragState', state: { progress: number; intent: SwipeAction | null }): void
+  (e: 'detailsChange', open: boolean): void
 }>()
 
 const showDetails = ref(false)
-const details = ref<MediaDetails | null>(null)
-const loadingDetails = ref(false)
 const dragOffset = ref({ x: 0, y: 0 })
 const isDragging = ref(false)
+const posterLoaded = ref(false)
+const posterImgRef = ref<HTMLImageElement | null>(null)
 
-watch(showDetails, async (open) => {
-  if (!open || details.value || props.item.source === 'mock') return
-  loadingDetails.value = true
-  try {
-    details.value = await fetchMediaDetails(props.item.media_type, props.item.tmdb_id)
-  } finally {
-    loadingDetails.value = false
-  }
+watch(showDetails, (open) => {
+  emit('detailsChange', open)
 })
 
-const displayWriters = computed(() =>
-  details.value?.writers?.length ? details.value.writers : props.item.writers ?? []
-)
-const displayStudios = computed(() =>
-  details.value?.studios?.length ? details.value.studios : props.item.studios ?? []
-)
-const displayDirectors = computed(() =>
-  details.value?.directors?.length ? details.value.directors : props.item.directors ?? []
-)
-const displayCast = computed(() =>
-  details.value?.cast?.length ? details.value.cast : props.item.cast ?? []
-)
-const displayKeywords = computed(() =>
-  details.value?.keywords?.length ? details.value.keywords : props.item.keywords ?? []
-)
-const trailerUrl = computed(() =>
-  details.value?.trailerKey ? `https://www.youtube.com/watch?v=${details.value.trailerKey}` : null
-)
-const tmdbUrl = computed(
-  () => `https://www.themoviedb.org/${props.item.media_type}/${props.item.tmdb_id}`
-)
-const flatrateProviders = computed(() => details.value?.providers?.flatrate ?? [])
+function onDetailAction(_item: MediaItem, action: SwipeAction) {
+  showDetails.value = false
+  nextTick(() => {
+    commitSwipe(action, 0, 0)
+  })
+}
 
 const imageSrc = computed(() => posterUrl(props.item.poster_path))
+
+watch(
+  imageSrc,
+  () => {
+    posterLoaded.value = Boolean(posterImgRef.value?.complete && posterImgRef.value?.naturalWidth > 0)
+  },
+  { immediate: true }
+)
 
 const activeIntent = computed<SwipeAction | null>(() => {
   const { x, y } = dragOffset.value
@@ -77,10 +71,27 @@ const activeIntent = computed<SwipeAction | null>(() => {
   return y < 0 ? 'watchlist' : 'skip'
 })
 
+watch(activeIntent, (next, prev) => {
+  if (props.isTop && next && next !== prev && isDragging.value) {
+    hapticTick()
+  }
+})
+
 const stampOpacity = computed(() => {
   const dist = Math.max(Math.abs(dragOffset.value.x), Math.abs(dragOffset.value.y))
   return Math.min(1, Math.max(0, (dist - 28) / 90))
 })
+
+const edgeGlowClass = computed(() => {
+  if (!props.isTop || !activeIntent.value) return ''
+  if (activeIntent.value === 'like') return 'ring-2 ring-emerald-400/70 shadow-[0_0_32px_rgba(52,211,153,0.35)]'
+  if (activeIntent.value === 'dislike') return 'ring-2 ring-rose-400/70 shadow-[0_0_32px_rgba(251,113,133,0.35)]'
+  if (activeIntent.value === 'watchlist') return 'ring-2 ring-sky-400/70 shadow-[0_0_32px_rgba(56,189,248,0.35)]'
+  return 'ring-2 ring-amber-400/70 shadow-[0_0_32px_rgba(251,191,36,0.35)]'
+})
+
+const visibleGenres = computed(() => props.item.genres.slice(0, 3))
+const extraGenreCount = computed(() => Math.max(0, props.item.genres.length - 3))
 
 const rotation = computed(() => {
   if (!props.isTop) return 0
@@ -97,6 +108,11 @@ const cardStyle = computed(() => {
 
 let startX = 0
 let startY = 0
+let lastMoveX = 0
+let lastMoveY = 0
+let lastMoveTime = 0
+let vx = 0
+let vy = 0
 let moved = false
 let activePointerId: number | null = null
 let activeTouchId: number | null = null
@@ -105,6 +121,33 @@ let swipeCommitted = false
 let commitTimer: number | null = null
 const isExiting = ref(false)
 const exitOffset = ref({ x: 0, y: 0 })
+
+function emitDragState(x: number, y: number) {
+  if (!props.isTop) return
+  const progress = Math.min(1, Math.hypot(x, y) / 140)
+  let intent: SwipeAction | null = null
+  if (Math.abs(x) >= 36 || Math.abs(y) >= 36) {
+    if (Math.abs(x) >= Math.abs(y)) intent = x > 0 ? 'like' : 'dislike'
+    else intent = y < 0 ? 'watchlist' : 'skip'
+  }
+  emit('dragState', { progress, intent })
+}
+
+function resetDragState() {
+  dragOffset.value = { x: 0, y: 0 }
+  emitDragState(0, 0)
+}
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val))
+}
+
+function computeExitOffset(action: SwipeAction, x: number, y: number): { x: number; y: number } {
+  if (action === 'like') return { x: 460, y: clamp(y * 1.4, -180, 180) }
+  if (action === 'dislike') return { x: -460, y: clamp(y * 1.4, -180, 180) }
+  if (action === 'watchlist') return { x: clamp(x * 1.4, -180, 180), y: -500 }
+  return { x: clamp(x * 1.4, -180, 180), y: 460 }
+}
 
 function cleanupPointerListeners() {
   window.removeEventListener('pointermove', onWindowPointerMove)
@@ -127,35 +170,66 @@ function cleanupAllListeners() {
     window.clearTimeout(commitTimer)
     commitTimer = null
   }
+  if (props.isTop) {
+    emit('dragState', { progress: 0, intent: null })
+  }
 }
 
-function resolveSwipeAction(x: number, y: number): SwipeAction | null {
+function resolveSwipeAction(x: number, y: number, velX = 0, velY = 0): SwipeAction | null {
   const thresholdX = 95
   const thresholdY = 95
-  if (Math.abs(x) >= Math.abs(y) && Math.abs(x) > thresholdX) {
+  const fastFlick = 550
+  const minFlickDist = 42
+  if (
+    Math.abs(x) >= Math.abs(y) &&
+    (Math.abs(x) > thresholdX || (Math.abs(velX) > fastFlick && Math.abs(x) > minFlickDist && Math.sign(velX) === Math.sign(x)))
+  ) {
     return x > 0 ? 'like' : 'dislike'
   }
-  if (Math.abs(y) > Math.abs(x) && Math.abs(y) > thresholdY) {
+  if (
+    Math.abs(y) > Math.abs(x) &&
+    (Math.abs(y) > thresholdY || (Math.abs(velY) > fastFlick && Math.abs(y) > minFlickDist && Math.sign(velY) === Math.sign(y)))
+  ) {
     return y < 0 ? 'watchlist' : 'skip'
   }
   return null
 }
 
-function commitSwipe(action: SwipeAction) {
+function commitSwipe(action: SwipeAction, releaseX = dragOffset.value.x, releaseY = dragOffset.value.y) {
   if (swipeCommitted) return
   swipeCommitted = true
+  hapticConfirm()
+  emit('dragState', { progress: 0, intent: null })
+  const targetExit = computeExitOffset(action, releaseX, releaseY)
   // Defer pointer-events-none and unmount until after WebKit finishes
   // dispatching the current touchend/pointerup turn, preventing stuck
   // touch-to-click state that forces a double tap on subsequent UI presses.
   commitTimer = window.setTimeout(() => {
     commitTimer = null
     isExiting.value = true
-    exitOffset.value = {
-      x: action === 'like' ? 420 : action === 'dislike' ? -420 : 0,
-      y: action === 'watchlist' ? -460 : action === 'skip' ? 420 : 0,
-    }
+    exitOffset.value = targetExit
     emit('swipe', action)
   }, 0)
+}
+
+watch(
+  () => props.programmaticAction,
+  (action) => {
+    if (!props.isTop || !action || swipeCommitted || isExiting.value) return
+    commitSwipe(action, 0, 0)
+  }
+)
+
+function trackVelocity(clientX: number, clientY: number) {
+  const now = performance.now()
+  const dt = now - lastMoveTime
+  if (dt > 8) {
+    vx = ((clientX - lastMoveX) / dt) * 1000
+    vy = ((clientY - lastMoveY) / dt) * 1000
+    lastMoveX = clientX
+    lastMoveY = clientY
+    lastMoveTime = now
+  }
 }
 
 function findTouch(list: TouchList, id: number): Touch | null {
@@ -177,6 +251,11 @@ function onTouchStart(e: TouchEvent) {
   activeTouchId = touch.identifier
   startX = touch.clientX
   startY = touch.clientY
+  lastMoveX = touch.clientX
+  lastMoveY = touch.clientY
+  lastMoveTime = performance.now()
+  vx = 0
+  vy = 0
   moved = false
   isDragging.value = true
   window.addEventListener('touchmove', onWindowTouchMove, { passive: false })
@@ -189,10 +268,12 @@ function onWindowTouchMove(e: TouchEvent) {
   const touch = findTouch(e.touches, activeTouchId)
   if (!touch) return
   e.preventDefault()
+  trackVelocity(touch.clientX, touch.clientY)
   const dx = touch.clientX - startX
   const dy = touch.clientY - startY
   if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
   dragOffset.value = { x: dx, y: dy }
+  emitDragState(dx, dy)
 }
 
 function onWindowTouchCancel(e: TouchEvent) {
@@ -201,7 +282,7 @@ function onWindowTouchCancel(e: TouchEvent) {
   lastTouchTime = Date.now()
   cleanupTouchListeners()
   isDragging.value = false
-  dragOffset.value = { x: 0, y: 0 }
+  resetDragState()
 }
 
 function onWindowTouchEnd(e: TouchEvent) {
@@ -212,11 +293,12 @@ function onWindowTouchEnd(e: TouchEvent) {
   isDragging.value = false
 
   const { x, y } = dragOffset.value
-  const action = resolveSwipeAction(x, y)
+  const stale = performance.now() - lastMoveTime > 90
+  const action = resolveSwipeAction(x, y, stale ? 0 : vx, stale ? 0 : vy)
 
   if (action) {
     e.preventDefault()
-    commitSwipe(action)
+    commitSwipe(action, x, y)
     return
   }
 
@@ -227,7 +309,7 @@ function onWindowTouchEnd(e: TouchEvent) {
     showDetails.value = true
   }
 
-  dragOffset.value = { x: 0, y: 0 }
+  resetDragState()
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -239,6 +321,11 @@ function onPointerDown(e: PointerEvent) {
   activePointerId = e.pointerId
   startX = e.clientX
   startY = e.clientY
+  lastMoveX = e.clientX
+  lastMoveY = e.clientY
+  lastMoveTime = performance.now()
+  vx = 0
+  vy = 0
   moved = false
   isDragging.value = true
   window.addEventListener('pointermove', onWindowPointerMove)
@@ -248,17 +335,19 @@ function onPointerDown(e: PointerEvent) {
 
 function onWindowPointerMove(e: PointerEvent) {
   if (e.pointerId !== activePointerId || !isDragging.value) return
+  trackVelocity(e.clientX, e.clientY)
   const dx = e.clientX - startX
   const dy = e.clientY - startY
   if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
   dragOffset.value = { x: dx, y: dy }
+  emitDragState(dx, dy)
 }
 
 function onWindowPointerCancel(e: PointerEvent) {
   if (e.pointerId !== activePointerId) return
   cleanupPointerListeners()
   isDragging.value = false
-  dragOffset.value = { x: 0, y: 0 }
+  resetDragState()
 }
 
 function onWindowPointerUp(e: PointerEvent) {
@@ -267,10 +356,11 @@ function onWindowPointerUp(e: PointerEvent) {
   isDragging.value = false
 
   const { x, y } = dragOffset.value
-  const action = resolveSwipeAction(x, y)
+  const stale = performance.now() - lastMoveTime > 90
+  const action = resolveSwipeAction(x, y, stale ? 0 : vx, stale ? 0 : vy)
 
   if (action) {
-    commitSwipe(action)
+    commitSwipe(action, x, y)
     return
   }
 
@@ -279,7 +369,7 @@ function onWindowPointerUp(e: PointerEvent) {
     showDetails.value = true
   }
 
-  dragOffset.value = { x: 0, y: 0 }
+  resetDragState()
 }
 
 onUnmounted(cleanupAllListeners)
@@ -294,12 +384,22 @@ const animateState = computed(() => {
       opacity: 1,
     }
   }
+  const p = Math.max(0, Math.min(1, props.topDragProgress ?? 0))
+  if (props.stackIndex === 1) {
+    return {
+      x: 0,
+      y: 10 * (1 - p),
+      rotate: -1.5 * (1 - p),
+      scale: 0.955 + 0.045 * p,
+      opacity: 0.75 + 0.25 * p,
+    }
+  }
   return {
     x: 0,
-    y: props.stackIndex * 10,
-    rotate: props.stackIndex === 1 ? -1.5 : 1.5,
-    scale: 1 - props.stackIndex * 0.045,
-    opacity: Math.max(0.45, 1 - props.stackIndex * 0.25),
+    y: 20 - 10 * p,
+    rotate: 1.5 - 3 * p,
+    scale: 0.91 + 0.045 * p,
+    opacity: 0.5 + 0.25 * p,
   }
 })
 </script>
@@ -321,23 +421,36 @@ const animateState = computed(() => {
     :transition="
       isDragging
         ? { type: 'tween', duration: 0 }
-        : { type: 'spring', stiffness: 320, damping: 28 }
+        : !isTop && (topDragProgress ?? 0) > 0
+          ? { type: 'tween', duration: 0.06 }
+          : { type: 'spring', stiffness: 320, damping: 28 }
     "
     @touchstart="onTouchStart"
     @pointerdown="onPointerDown"
   >
     <div
-      class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl shadow-black/70"
+      class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl shadow-black/70 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14)]"
       :style="cardStyle"
     >
+      <!-- Directional edge glow overlay while dragging -->
+      <div
+        v-if="isTop && activeIntent"
+        class="pointer-events-none absolute inset-0 z-20 rounded-[28px] transition-opacity duration-75"
+        :class="edgeGlowClass"
+        :style="{ opacity: stampOpacity }"
+      />
+
       <!-- Optional TMDB poster background -->
       <img
         v-if="imageSrc"
+        ref="posterImgRef"
         :src="imageSrc"
         :alt="item.title"
         referrerpolicy="no-referrer"
         draggable="false"
-        class="pointer-events-none absolute inset-0 h-full w-full object-cover"
+        class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300"
+        :class="posterLoaded ? 'opacity-100' : 'opacity-0'"
+        @load="posterLoaded = true"
       />
       <div
         v-if="imageSrc"
@@ -398,7 +511,7 @@ const animateState = computed(() => {
             {{ item.media_type === 'tv' ? 'Series' : 'Movie' }}
           </span>
           <span
-            class="inline-flex items-center gap-1 rounded-full bg-black/50 px-2.5 py-1 text-[11px] font-semibold text-amber-300 backdrop-blur-md"
+            class="inline-flex items-center gap-1 rounded-full bg-black/50 px-2.5 py-1 text-[11px] font-semibold tabular-nums text-amber-300 backdrop-blur-md"
           >
             <Star class="h-3 w-3 fill-amber-300" />
             {{ item.vote_average.toFixed(1) }}
@@ -444,7 +557,7 @@ const animateState = computed(() => {
           >
             {{ item.title }}
           </h2>
-          <div class="mt-1 flex items-center gap-2.5 text-xs text-zinc-300">
+          <div class="mt-1 flex items-center gap-2.5 text-xs tabular-nums text-zinc-300">
             <span>{{ item.release_year }}</span>
             <span v-if="item.runtime" class="inline-flex items-center gap-1">
               <Clock class="h-3 w-3 text-zinc-400" />
@@ -462,189 +575,36 @@ const animateState = computed(() => {
 
         <div class="flex flex-wrap gap-1.5">
           <span
-            v-for="genre in item.genres"
+            v-for="genre in visibleGenres"
             :key="genre"
-            class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200"
+            class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 backdrop-blur-xs"
           >
             {{ genre }}
           </span>
+          <span
+            v-if="extraGenreCount > 0"
+            class="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-medium text-zinc-300 tabular-nums backdrop-blur-xs"
+          >
+            +{{ extraGenreCount }}
+          </span>
         </div>
 
-        <p class="line-clamp-3 text-[13px] leading-relaxed text-zinc-300">
+        <p class="line-clamp-2 text-[13px] leading-relaxed text-zinc-300">
           {{ item.overview }}
         </p>
       </div>
 
-      <!-- Details drawer overlay -->
-      <div
-        v-if="showDetails"
-        class="absolute inset-0 z-40 flex flex-col justify-between bg-zinc-950/95 p-5 backdrop-blur-lg"
-        @touchstart.stop
-        @pointerdown.stop
-      >
-        <div class="space-y-4 overflow-y-auto no-scrollbar">
-          <div class="flex items-start justify-between gap-3">
-            <div>
-              <p class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
-                {{ item.media_type === 'tv' ? 'TV Series' : 'Movie' }} ·
-                {{ item.release_year }}
-              </p>
-              <h3 class="mt-1 text-2xl font-bold text-white">
-                {{ item.title }}
-              </h3>
-            </div>
-            <button
-              type="button"
-              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-200"
-              @click="showDetails = false"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-
-          <div class="flex items-center gap-3 text-sm text-zinc-300">
-            <span class="inline-flex items-center gap-1 font-semibold text-amber-300">
-              <Star class="h-4 w-4 fill-amber-300" />
-              {{ item.vote_average.toFixed(1) }}
-            </span>
-            <span v-if="item.runtime" class="text-zinc-400">
-              {{
-                item.media_type === 'tv'
-                  ? `${item.runtime} min episodes`
-                  : `${item.runtime} min`
-              }}
-            </span>
-            <span class="rounded bg-white/10 px-1.5 py-0.5 text-xs uppercase">
-              {{ item.original_language }}
-            </span>
-          </div>
-
-          <p class="text-sm leading-relaxed text-zinc-200">
-            {{ item.overview }}
-          </p>
-
-          <div v-if="item.source !== 'mock'" class="flex flex-wrap gap-2">
-            <a
-              v-if="trailerUrl"
-              :href="trailerUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
-            >
-              <Play class="h-3.5 w-3.5 fill-zinc-950" />
-              Watch Trailer
-            </a>
-            <a
-              :href="tmdbUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/10"
-            >
-              TMDB
-              <ExternalLink class="h-3 w-3" />
-            </a>
-          </div>
-
-          <div v-if="loadingDetails" class="flex items-center gap-2 text-xs text-zinc-500">
-            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-            Loading trailer &amp; streaming info…
-          </div>
-          <div v-else-if="flatrateProviders.length > 0" class="space-y-1.5">
-            <p class="text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              Streaming On
-            </p>
-            <div class="flex flex-wrap gap-1.5">
-              <div
-                v-for="p in flatrateProviders"
-                :key="p.id"
-                class="inline-flex items-center gap-1.5 rounded-lg bg-white/10 py-1 pl-1 pr-2 text-[11px] font-medium text-zinc-100"
-              >
-                <img
-                  v-if="providerLogoUrl(p.logo_path)"
-                  :src="providerLogoUrl(p.logo_path)!"
-                  :alt="p.name"
-                  class="h-4 w-4 rounded"
-                />
-                <span>{{ p.name }}</span>
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <p class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              Genres
-            </p>
-            <div class="flex flex-wrap gap-1.5">
-              <span
-                v-for="g in item.genres"
-                :key="g"
-                class="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white"
-              >
-                {{ g }}
-              </span>
-            </div>
-          </div>
-
-          <div v-if="displayDirectors.length">
-            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              {{ item.media_type === 'tv' ? 'Created by' : 'Directed by' }}
-            </p>
-            <p class="text-sm text-zinc-200">
-              {{ displayDirectors.join(', ') }}
-            </p>
-          </div>
-
-          <div v-if="displayWriters.length">
-            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              Written by
-            </p>
-            <p class="text-sm text-zinc-300">
-              {{ displayWriters.join(', ') }}
-            </p>
-          </div>
-
-          <div v-if="displayCast.length">
-            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              Cast
-            </p>
-            <p class="text-sm text-zinc-300">
-              {{ displayCast.join(' · ') }}
-            </p>
-          </div>
-
-          <div v-if="displayStudios.length">
-            <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              {{ item.media_type === 'tv' ? 'Network & Studio' : 'Studio' }}
-            </p>
-            <p class="text-sm text-zinc-300">
-              {{ displayStudios.join(' · ') }}
-            </p>
-          </div>
-
-          <div v-if="displayKeywords.length">
-            <p class="mb-2 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-              Vibe &amp; Themes
-            </p>
-            <div class="flex flex-wrap gap-1.5">
-              <span
-                v-for="k in displayKeywords"
-                :key="k"
-                class="rounded-full border border-white/10 px-2.5 py-0.5 text-xs text-zinc-300"
-              >
-                #{{ k }}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          class="mt-4 w-full rounded-xl bg-white/10 py-2.5 text-sm font-semibold text-white transition hover:bg-white/15"
-          @click="showDetails = false"
-        >
-          Back to card
-        </button>
-      </div>
+      <Teleport to="body">
+        <AnimatePresence>
+          <MediaDetailModal
+            v-if="showDetails"
+            :item="item"
+            :show-skip="true"
+            @close="showDetails = false"
+            @action="onDetailAction"
+          />
+        </AnimatePresence>
+      </Teleport>
     </div>
   </motion.div>
 </template>

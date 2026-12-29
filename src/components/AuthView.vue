@@ -139,27 +139,31 @@ async function submit() {
         >
           <button
             type="button"
-            class="rounded-xl py-2 transition"
-            :class="
-              mode === 'signin'
-                ? 'bg-zinc-800 text-white shadow'
-                : 'text-zinc-400 hover:text-zinc-200'
-            "
+            class="relative rounded-xl py-2 transition"
+            :class="mode === 'signin' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'"
             @click="switchMode('signin')"
           >
-            Sign in
+            <motion.span
+              v-if="mode === 'signin'"
+              layout-id="auth-mode-pill"
+              :transition="{ type: 'spring', stiffness: 420, damping: 32 }"
+              class="absolute inset-0 rounded-xl bg-zinc-800 shadow"
+            />
+            <span class="relative z-10">Sign in</span>
           </button>
           <button
             type="button"
-            class="rounded-xl py-2 transition"
-            :class="
-              mode === 'signup'
-                ? 'bg-zinc-800 text-white shadow'
-                : 'text-zinc-400 hover:text-zinc-200'
-            "
+            class="relative rounded-xl py-2 transition"
+            :class="mode === 'signup' ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'"
             @click="switchMode('signup')"
           >
-            Create account
+            <motion.span
+              v-if="mode === 'signup'"
+              layout-id="auth-mode-pill"
+              :transition="{ type: 'spring', stiffness: 420, damping: 32 }"
+              class="absolute inset-0 rounded-xl bg-zinc-800 shadow"
+            />
+            <span class="relative z-10">Create account</span>
           </button>
         </div>
 

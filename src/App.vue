@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Session, RealtimeChannel } from '@supabase/supabase-js'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   Flame,
   Sparkles,
@@ -137,15 +138,39 @@ const resettingPassword = ref(false)
 const resetPasswordError = ref<string | null>(null)
 
 // Toast notifications
-const toast = ref<{ kind: 'ok' | 'err'; text: string } | null>(null)
+const toast = ref<{
+  kind: 'ok' | 'err'
+  text: string
+  actionLabel?: string
+  onAction?: () => void
+} | null>(null)
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
-function showToast(text: string, kind: 'ok' | 'err' = 'ok') {
-  toast.value = { kind, text }
+function showToast(
+  text: string,
+  kind: 'ok' | 'err' = 'ok',
+  action?: { label: string; handler: () => void }
+) {
+  toast.value = {
+    kind,
+    text,
+    actionLabel: action?.label,
+    onAction: action?.handler,
+  }
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     toast.value = null
-  }, 3000)
+  }, action ? 4200 : 3000)
+}
+
+function triggerToastAction() {
+  const fn = toast.value?.onAction
+  toast.value = null
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  if (fn) fn()
 }
 
 let realtimeChannel: RealtimeChannel | null = null
@@ -182,6 +207,109 @@ const myWeights = computed(
 const hasActiveTune = computed(
   () => boostedGenres.value.length > 0 || hasActiveDiscoveryFilters(discoveryFilters.value)
 )
+
+const ERA_LABELS: Record<string, string> = {
+  '2020s': '2020s',
+  '2010s': '2010s',
+  '2000s': '2000s',
+  classics: 'Classics',
+}
+const LANG_LABELS: Record<string, string> = {
+  en: 'English',
+  'non-en': 'Non-English',
+  ko: 'Korean',
+  ja: 'Japanese',
+  es: 'Spanish',
+  fr: 'French',
+}
+const PROVIDER_LABELS: Record<number, string> = {
+  8: 'Netflix',
+  9: 'Prime Video',
+  337: 'Disney+',
+  350: 'Apple TV+',
+  1899: 'Max',
+  15: 'Hulu',
+}
+
+interface ActiveFilterChip {
+  key: string
+  kind: 'genre' | 'era' | 'runtime' | 'language' | 'provider'
+  value: string | number
+  label: string
+}
+
+const activeFilterChips = computed<ActiveFilterChip[]>(() => {
+  const chips: ActiveFilterChip[] = []
+  for (const g of boostedGenres.value) {
+    chips.push({ key: `genre:${g}`, kind: 'genre', value: g, label: g })
+  }
+  const f = discoveryFilters.value
+  for (const era of f.eras ?? []) {
+    chips.push({ key: `era:${era}`, kind: 'era', value: era, label: ERA_LABELS[era] ?? era })
+  }
+  if (f.maxRuntime !== null && f.maxRuntime !== undefined) {
+    chips.push({ key: 'runtime', kind: 'runtime', value: f.maxRuntime, label: `≤ ${f.maxRuntime}m` })
+  }
+  for (const lang of f.languages ?? []) {
+    chips.push({ key: `lang:${lang}`, kind: 'language', value: lang, label: LANG_LABELS[lang] ?? lang.toUpperCase() })
+  }
+  for (const pid of f.watchProviders ?? []) {
+    chips.push({ key: `prov:${pid}`, kind: 'provider', value: pid, label: PROVIDER_LABELS[pid] ?? `Provider ${pid}` })
+  }
+  return chips
+})
+
+function removeFilterChip(chip: ActiveFilterChip) {
+  let nextGenres = [...boostedGenres.value]
+  const nextFilters: DiscoveryFilters = {
+    eras: [...(discoveryFilters.value.eras ?? [])],
+    maxRuntime: discoveryFilters.value.maxRuntime ?? null,
+    languages: [...(discoveryFilters.value.languages ?? [])],
+    watchProviders: [...(discoveryFilters.value.watchProviders ?? [])],
+  }
+  if (chip.kind === 'genre') {
+    nextGenres = nextGenres.filter((g) => g !== chip.value)
+  } else if (chip.kind === 'era') {
+    nextFilters.eras = nextFilters.eras?.filter((e) => e !== chip.value)
+  } else if (chip.kind === 'runtime') {
+    nextFilters.maxRuntime = null
+  } else if (chip.kind === 'language') {
+    nextFilters.languages = nextFilters.languages?.filter((l) => l !== chip.value)
+  } else if (chip.kind === 'provider') {
+    nextFilters.watchProviders = nextFilters.watchProviders?.filter((p) => p !== chip.value)
+  }
+  void applyVibeBoost(nextGenres, nextFilters)
+}
+
+function clearAllFilters() {
+  void applyVibeBoost([], { ...DEFAULT_FILTERS })
+}
+
+const anyModalOpen = computed(
+  () =>
+    showSearch.value ||
+    showVibePicker.value ||
+    showOnboarding.value ||
+    showPasswordReset.value ||
+    Boolean(matchAlert.value)
+)
+
+const sharedMatchCount = computed(() => {
+  if (activeProfile.value?.type !== 'shared') return 0
+  const byMedia = new Map<string, Set<string>>()
+  for (const s of allSwipes.value) {
+    if (s.action !== 'like' && s.action !== 'watchlist') continue
+    const key = `${s.media_type}:${s.tmdb_id}`
+    const set = byMedia.get(key)
+    if (set) set.add(s.user_id)
+    else byMedia.set(key, new Set([s.user_id]))
+  }
+  let count = 0
+  for (const set of byMedia.values()) {
+    if (set.size >= 2) count++
+  }
+  return count
+})
 
 const isProfileLoading = computed(
   () =>
@@ -1232,10 +1360,21 @@ async function handleUpdateSwipeAction(item: MediaItem, action: SwipeAction) {
     (s) => s.media_type === item.media_type && s.tmdb_id === item.tmdb_id
   )
   if (existing?.action === action) return
+  const prevSwipe = existing ? { ...existing } : undefined
   await handleSwipe(item, action, { recordUndo: false })
-  if (action === 'like') showToast(`Added "${item.title}" to Liked`)
-  else if (action === 'watchlist') showToast(`Saved "${item.title}" to Watchlist`)
-  else if (action === 'dislike') showToast(`Marked "${item.title}" as Nope`)
+  const undoAction = {
+    label: 'Undo',
+    handler: () => {
+      if (prevSwipe) {
+        void handleSwipe(prevSwipe.media_snapshot, prevSwipe.action, { recordUndo: false })
+      } else {
+        void handleRemoveMedia(item)
+      }
+    },
+  }
+  if (action === 'like') showToast(`Added "${item.title}" to Liked`, 'ok', undoAction)
+  else if (action === 'watchlist') showToast(`Saved "${item.title}" to Watchlist`, 'ok', undoAction)
+  else if (action === 'dislike') showToast(`Marked "${item.title}" as Nope`, 'ok', undoAction)
 }
 
 async function handleRemoveMedia(item: MediaItem) {
@@ -1398,6 +1537,13 @@ async function handleRemoveSwipe(swipe: SwipeRecord) {
     },
     { onConflict: 'profile_id,user_id' }
   )
+
+  showToast(`Removed "${swipe.media_snapshot?.title ?? 'title'}"`, 'ok', {
+    label: 'Undo',
+    handler: () => {
+      void handleSwipe(swipe.media_snapshot, swipe.action, { recordUndo: false })
+    },
+  })
 }
 
 async function handleUpdateDisplayName(name: string) {
@@ -1654,8 +1800,15 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!authReady" class="flex h-full items-center justify-center bg-zinc-950">
-    <Flame class="h-8 w-8 animate-pulse text-amber-400" />
+  <div v-if="!authReady" class="relative flex h-full flex-col items-center justify-center overflow-hidden bg-zinc-950">
+    <div
+      class="pointer-events-none absolute h-64 w-64 rounded-full bg-amber-500/15 blur-3xl"
+    />
+    <img
+      src="/icon.svg"
+      alt="Swiper"
+      class="relative h-16 w-16 animate-pulse rounded-2xl shadow-2xl shadow-amber-500/20"
+    />
   </div>
 
   <AuthView v-else-if="!session" @authenticated="handleAuthenticated" />
@@ -1691,38 +1844,44 @@ onUnmounted(() => {
         </button>
 
         <!-- Dropdown -->
-        <div
-          v-if="showSwitcher"
-          class="absolute left-0 top-11 z-40 w-56 rounded-2xl border border-white/10 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur-xl"
-        >
-          <button
-            v-for="p in profiles"
-            :key="p.id"
-            type="button"
-            class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition"
-            :class="
-              p.id === activeProfileId
-                ? 'bg-white/10 text-white'
-                : 'text-zinc-300 hover:bg-white/5'
-            "
-            @click="selectProfile(p.id)"
+        <AnimatePresence>
+          <motion.div
+            v-if="showSwitcher"
+            :initial="{ opacity: 0, y: -6, scale: 0.96 }"
+            :animate="{ opacity: 1, y: 0, scale: 1 }"
+            :exit="{ opacity: 0, y: -6, scale: 0.96 }"
+            :transition="{ duration: 0.14 }"
+            class="surface-glass absolute left-0 top-11 z-40 w-56 origin-top-left rounded-2xl border border-white/10 bg-zinc-900/95 p-1.5 shadow-2xl backdrop-blur-xl"
           >
-            <Users
-              v-if="p.type === 'shared'"
-              class="h-3.5 w-3.5 shrink-0 text-emerald-400"
-            />
-            <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span class="truncate">{{ p.name }}</span>
-          </button>
-          <div class="my-1 border-t border-white/10" />
-          <button
-            type="button"
-            class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-amber-300 transition hover:bg-white/5"
-            @click="showSwitcher = false; activeTab = 'profiles'"
-          >
-            Manage or join spaces…
-          </button>
-        </div>
+            <button
+              v-for="p in profiles"
+              :key="p.id"
+              type="button"
+              class="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition"
+              :class="
+                p.id === activeProfileId
+                  ? 'bg-white/10 text-white'
+                  : 'text-zinc-300 hover:bg-white/5'
+              "
+              @click="selectProfile(p.id)"
+            >
+              <Users
+                v-if="p.type === 'shared'"
+                class="h-3.5 w-3.5 shrink-0 text-emerald-400"
+              />
+              <User v-else class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span class="truncate">{{ p.name }}</span>
+            </button>
+            <div class="my-1 border-t border-white/10" />
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-medium text-amber-300 transition hover:bg-white/5"
+              @click="showSwitcher = false; activeTab = 'profiles'"
+            >
+              Manage or join spaces…
+            </button>
+          </motion.div>
+        </AnimatePresence>
       </div>
 
       <!-- Search + Vibes + Movies | Series | Both Toggle -->
@@ -1762,47 +1921,83 @@ onUnmounted(() => {
           >
             <button
               type="button"
-              class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
-              :class="
-                mediaFilter === 'both'
-                  ? 'bg-white text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              "
+              class="relative flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
+              :class="mediaFilter === 'both' ? 'text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'"
               @click="mediaFilter = 'both'"
             >
-              <Layers class="hidden h-3 w-3 sm:block" />
-              All
+              <motion.span
+                v-if="mediaFilter === 'both'"
+                layout-id="header-media-pill"
+                :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+                class="absolute inset-0 rounded-full bg-white shadow"
+              />
+              <Layers class="relative z-10 hidden h-3 w-3 sm:block" />
+              <span class="relative z-10">All</span>
             </button>
             <button
               type="button"
-              class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
-              :class="
-                mediaFilter === 'movie'
-                  ? 'bg-white text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              "
+              class="relative flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
+              :class="mediaFilter === 'movie' ? 'text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'"
               @click="mediaFilter = 'movie'"
             >
-              <Film class="hidden h-3 w-3 sm:block" />
-              Film
+              <motion.span
+                v-if="mediaFilter === 'movie'"
+                layout-id="header-media-pill"
+                :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+                class="absolute inset-0 rounded-full bg-white shadow"
+              />
+              <Film class="relative z-10 hidden h-3 w-3 sm:block" />
+              <span class="relative z-10">Film</span>
             </button>
             <button
               type="button"
-              class="flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
-              :class="
-                mediaFilter === 'tv'
-                  ? 'bg-white text-zinc-950'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              "
+              class="relative flex items-center gap-1 rounded-full px-2 py-1 transition sm:px-2.5"
+              :class="mediaFilter === 'tv' ? 'text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'"
               @click="mediaFilter = 'tv'"
             >
-              <Tv class="hidden h-3 w-3 sm:block" />
-              TV
+              <motion.span
+                v-if="mediaFilter === 'tv'"
+                layout-id="header-media-pill"
+                :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+                class="absolute inset-0 rounded-full bg-white shadow"
+              />
+              <Tv class="relative z-10 hidden h-3 w-3 sm:block" />
+              <span class="relative z-10">TV</span>
             </button>
           </div>
         </template>
       </div>
     </header>
+
+    <!-- Active Filter Chips -->
+    <div
+      v-if="(activeTab === 'discover' || activeTab === 'picks') && activeFilterChips.length > 0"
+      class="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.05] bg-zinc-950/90 px-3 py-1.5 no-scrollbar sm:px-4"
+    >
+      <button
+        v-for="chip in activeFilterChips"
+        :key="chip.key"
+        type="button"
+        class="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition hover:brightness-110 active:scale-95"
+        :class="
+          chip.kind === 'genre'
+            ? 'border-amber-400/35 bg-amber-400/15 text-amber-200'
+            : 'border-white/15 bg-zinc-900 text-zinc-200'
+        "
+        @click="removeFilterChip(chip)"
+      >
+        <span>{{ chip.label }}</span>
+        <X class="h-3 w-3 opacity-75" />
+      </button>
+      <button
+        v-if="activeFilterChips.length >= 2"
+        type="button"
+        class="shrink-0 px-2 py-0.5 text-[11px] font-medium text-zinc-400 transition hover:text-white"
+        @click="clearAllFilters"
+      >
+        Clear all
+      </button>
+    </div>
 
     <!-- Backdrop for closing switcher -->
     <div
@@ -1823,6 +2018,8 @@ onUnmounted(() => {
         :has-more-pages="hasMorePages"
         :initialized="deckInitialized"
         :media-filter="mediaFilter"
+        :shortcuts-disabled="anyModalOpen"
+        :swipe-count="mySwipes.length"
         @swipe="handleSwipe"
         @undo="handleUndo"
         @reset-skips="handleResetSkips"
@@ -1887,147 +2084,219 @@ onUnmounted(() => {
     </main>
 
     <!-- Floating Toast -->
-    <div
-      v-if="toast"
-      class="pointer-events-none fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-full border px-4 py-2 text-xs font-semibold shadow-2xl backdrop-blur-md"
-      :class="
-        toast.kind === 'err'
-          ? 'border-rose-400/40 bg-rose-950/90 text-rose-200'
-          : 'border-emerald-400/40 bg-zinc-900/95 text-emerald-200'
-      "
-    >
-      {{ toast.text }}
-    </div>
+    <AnimatePresence>
+      <motion.div
+        v-if="toast"
+        :initial="{ opacity: 0, y: -12, scale: 0.96 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: -10, scale: 0.96 }"
+        :transition="{ duration: 0.18 }"
+        class="pointer-events-auto fixed left-1/2 top-16 z-50 flex max-w-[90vw] -translate-x-1/2 items-center gap-2.5 rounded-full border px-4 py-2 text-xs font-semibold shadow-2xl backdrop-blur-md"
+        :class="
+          toast.kind === 'err'
+            ? 'border-rose-400/40 bg-rose-950/95 text-rose-200'
+            : 'border-emerald-400/40 bg-zinc-900/95 text-emerald-200'
+        "
+      >
+        <span class="truncate">{{ toast.text }}</span>
+        <button
+          v-if="toast.actionLabel && toast.onAction"
+          type="button"
+          class="shrink-0 rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold text-white transition hover:bg-white/25 active:scale-95"
+          @click="triggerToastAction"
+        >
+          {{ toast.actionLabel }}
+        </button>
+      </motion.div>
+    </AnimatePresence>
 
     <!-- Bottom Tab Bar -->
     <nav
-      class="grid grid-cols-4 border-t border-white/[0.06] bg-zinc-950/95 px-2 pt-2 backdrop-blur-md pb-safe"
+      class="grid grid-cols-4 border-t border-white/[0.06] bg-zinc-950/95 px-2 pt-1.5 backdrop-blur-md pb-safe"
     >
       <button
         type="button"
-        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        class="relative flex flex-col items-center gap-1 py-1.5 text-[11px] font-medium transition"
         :class="
           activeTab === 'discover' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'discover'"
       >
+        <motion.span
+          v-if="activeTab === 'discover'"
+          layout-id="bottom-nav-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute -top-1.5 h-0.5 w-8 rounded-full bg-amber-400"
+        />
         <Flame class="h-5 w-5" />
         <span>Discover</span>
       </button>
 
       <button
         type="button"
-        class="relative flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        class="relative flex flex-col items-center gap-1 py-1.5 text-[11px] font-medium transition"
         :class="
           activeTab === 'picks' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'picks'"
       >
-        <Sparkles class="h-5 w-5" />
+        <motion.span
+          v-if="activeTab === 'picks'"
+          layout-id="bottom-nav-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute -top-1.5 h-0.5 w-8 rounded-full bg-amber-400"
+        />
+        <span class="relative">
+          <Sparkles class="h-5 w-5" />
+          <span
+            v-if="session && mySwipes.length < 20 && !isProfileLoading"
+            class="absolute -right-4 -top-1 rounded-full bg-zinc-800 px-1 py-px text-[8px] font-bold tabular-nums text-amber-300 ring-1 ring-white/10"
+          >
+            {{ mySwipes.length }}
+          </span>
+        </span>
         <span>For You</span>
       </button>
 
       <button
         type="button"
-        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        class="relative flex flex-col items-center gap-1 py-1.5 text-[11px] font-medium transition"
         :class="
           activeTab === 'library' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'library'"
       >
-        <Bookmark class="h-5 w-5" />
+        <motion.span
+          v-if="activeTab === 'library'"
+          layout-id="bottom-nav-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute -top-1.5 h-0.5 w-8 rounded-full bg-amber-400"
+        />
+        <span class="relative">
+          <Bookmark class="h-5 w-5" />
+          <span
+            v-if="activeProfile?.type === 'shared' && sharedMatchCount > 0"
+            class="absolute -right-3.5 -top-1 inline-flex min-w-[16px] items-center justify-center rounded-full bg-emerald-500 px-1 py-px text-[8px] font-bold tabular-nums text-zinc-950"
+          >
+            {{ sharedMatchCount > 99 ? '99+' : sharedMatchCount }}
+          </span>
+        </span>
         <span>{{ activeProfile?.type === 'shared' ? 'Matches' : 'Watchlist' }}</span>
       </button>
 
       <button
         type="button"
-        class="flex flex-col items-center gap-1 py-1 text-[11px] font-medium transition"
+        class="relative flex flex-col items-center gap-1 py-1.5 text-[11px] font-medium transition"
         :class="
           activeTab === 'profiles' ? 'text-amber-400' : 'text-zinc-500 hover:text-zinc-300'
         "
         @click="activeTab = 'profiles'"
       >
+        <motion.span
+          v-if="activeTab === 'profiles'"
+          layout-id="bottom-nav-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute -top-1.5 h-0.5 w-8 rounded-full bg-amber-400"
+        />
         <Users class="h-5 w-5" />
         <span>Profiles</span>
       </button>
     </nav>
 
     <!-- Search Modal -->
-    <SearchModal
-      v-if="showSearch"
-      :my-swipes="mySwipes"
-      @close="showSearch = false"
-      @action="handleUpdateSwipeAction"
-      @remove="handleRemoveMedia"
-    />
+    <AnimatePresence>
+      <SearchModal
+        v-if="showSearch"
+        :my-swipes="mySwipes"
+        @close="showSearch = false"
+        @action="handleUpdateSwipeAction"
+        @remove="handleRemoveMedia"
+      />
+    </AnimatePresence>
 
     <!-- Vibe / Genre & Filter Picker Modal -->
-    <VibePickerModal
-      v-if="showVibePicker"
-      :active-genres="boostedGenres"
-      :active-filters="discoveryFilters"
-      @close="showVibePicker = false"
-      @apply="applyVibeBoost"
-    />
+    <AnimatePresence>
+      <VibePickerModal
+        v-if="showVibePicker"
+        :active-genres="boostedGenres"
+        :active-filters="discoveryFilters"
+        @close="showVibePicker = false"
+        @apply="applyVibeBoost"
+      />
+    </AnimatePresence>
 
     <!-- Onboarding Modal -->
-    <OnboardingModal
-      v-if="showOnboarding"
-      :initial-display-name="currentDisplayName"
-      @complete="handleCompleteOnboarding"
-      @skip="handleSkipOnboarding"
-    />
+    <AnimatePresence>
+      <OnboardingModal
+        v-if="showOnboarding"
+        :initial-display-name="currentDisplayName"
+        @complete="handleCompleteOnboarding"
+        @skip="handleSkipOnboarding"
+      />
+    </AnimatePresence>
 
     <!-- Password Recovery Modal -->
-    <div
-      v-if="showPasswordReset"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-5 backdrop-blur-md"
-    >
-      <form
-        class="w-full max-w-xs space-y-4 rounded-[28px] border border-white/10 bg-zinc-900 p-6 shadow-2xl"
-        @submit.prevent="submitNewPassword"
+    <AnimatePresence>
+      <motion.div
+        v-if="showPasswordReset"
+        :initial="{ opacity: 0 }"
+        :animate="{ opacity: 1 }"
+        :exit="{ opacity: 0 }"
+        :transition="{ duration: 0.18 }"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-5 backdrop-blur-md"
       >
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2 text-amber-400">
-            <KeyRound class="h-4 w-4" />
-            <h3 class="text-sm font-bold text-white">Set new password</h3>
-          </div>
-          <button
-            type="button"
-            class="text-zinc-400 hover:text-white"
-            @click="showPasswordReset = false"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-        <input
-          v-model="newPassword"
-          type="password"
-          minlength="6"
-          required
-          placeholder="New password (6+ chars)"
-          class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 outline-none focus:border-amber-400/60"
-        />
-        <p v-if="resetPasswordError" class="text-xs text-rose-300">
-          {{ resetPasswordError }}
-        </p>
-        <button
-          type="submit"
-          :disabled="resettingPassword"
-          class="w-full rounded-xl bg-amber-400 py-2.5 text-sm font-semibold text-zinc-950 disabled:opacity-50"
+        <motion.form
+          :initial="{ scale: 0.92, opacity: 0, y: 12 }"
+          :animate="{ scale: 1, opacity: 1, y: 0 }"
+          :exit="{ scale: 0.94, opacity: 0, y: 10 }"
+          :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
+          class="surface-glass w-full max-w-xs space-y-4 rounded-[28px] border border-white/10 bg-zinc-900 p-6 shadow-2xl"
+          @submit.prevent="submitNewPassword"
         >
-          {{ resettingPassword ? 'Saving…' : 'Update password' }}
-        </button>
-      </form>
-    </div>
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2 text-amber-400">
+              <KeyRound class="h-4 w-4" />
+              <h3 class="text-sm font-bold text-white">Set new password</h3>
+            </div>
+            <button
+              type="button"
+              class="text-zinc-400 hover:text-white"
+              @click="showPasswordReset = false"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+          <input
+            v-model="newPassword"
+            type="password"
+            minlength="6"
+            required
+            placeholder="New password (6+ chars)"
+            class="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 outline-none focus:border-amber-400/60"
+          />
+          <p v-if="resetPasswordError" class="text-xs text-rose-300">
+            {{ resetPasswordError }}
+          </p>
+          <button
+            type="submit"
+            :disabled="resettingPassword"
+            class="w-full rounded-xl bg-amber-400 py-2.5 text-sm font-semibold text-zinc-950 disabled:opacity-50"
+          >
+            {{ resettingPassword ? 'Saving…' : 'Update password' }}
+          </button>
+        </motion.form>
+      </motion.div>
+    </AnimatePresence>
 
     <!-- Realtime Match Modal -->
-    <MatchModal
-      v-if="matchAlert"
-      :match="matchAlert"
-      @close="matchAlert = null"
-      @view-matches="matchAlert = null; activeTab = 'library'"
-    />
+    <AnimatePresence>
+      <MatchModal
+        v-if="matchAlert"
+        :match="matchAlert"
+        @close="matchAlert = null"
+        @view-matches="matchAlert = null; activeTab = 'library'"
+      />
+    </AnimatePresence>
   </div>
 
   <!-- App Update Banner -->

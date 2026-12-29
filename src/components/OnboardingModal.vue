@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { motion } from 'motion-v'
 import { Sparkles, Check, ArrowRight } from 'lucide-vue-next'
 
@@ -44,15 +44,32 @@ function submit() {
     genres: [...selected.value],
   })
 }
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('skip')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeyDown))
+onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 px-4 backdrop-blur-md">
+  <motion.div
+    :initial="{ opacity: 0 }"
+    :animate="{ opacity: 1 }"
+    :exit="{ opacity: 0 }"
+    :transition="{ duration: 0.18 }"
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/85 px-4 backdrop-blur-md"
+  >
     <motion.div
       :initial="{ scale: 0.92, opacity: 0, y: 18 }"
       :animate="{ scale: 1, opacity: 1, y: 0 }"
+      :exit="{ scale: 0.94, opacity: 0, y: 12 }"
       :transition="{ type: 'spring', stiffness: 300, damping: 26 }"
-      class="w-full max-w-sm rounded-[28px] border border-amber-400/20 bg-zinc-900 p-6 shadow-2xl"
+      class="surface-glass w-full max-w-sm rounded-[28px] border border-amber-400/20 bg-zinc-900 p-6 shadow-2xl"
     >
       <div class="mb-4 flex items-center gap-2 text-amber-400">
         <Sparkles class="h-5 w-5" />
@@ -124,5 +141,5 @@ function submit() {
         </button>
       </div>
     </motion.div>
-  </div>
+  </motion.div>
 </template>

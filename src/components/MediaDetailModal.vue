@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { motion } from 'motion-v'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   X,
   Star,
   Clock,
   Bookmark,
   Heart,
+  EyeOff,
   Play,
   ExternalLink,
   Trash2,
@@ -17,11 +18,13 @@ import {
 } from 'lucide-vue-next'
 import type { MediaDetails, MediaItem, SwipeAction } from '../types'
 import { fetchMediaDetails, posterUrl, providerLogoUrl } from '../lib/tmdb'
+import TrailerPlayerModal from './TrailerPlayerModal.vue'
 
 const props = defineProps<{
   item: MediaItem & { reason?: string; match_percent?: number }
   currentAction?: SwipeAction | null
   showRemove?: boolean
+  showSkip?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -32,6 +35,43 @@ const emit = defineEmits<{
 
 const details = ref<MediaDetails | null>(null)
 const loadingDetails = ref(false)
+const showTrailer = ref(false)
+
+const sheetDragY = ref(0)
+const sheetDragging = ref(false)
+let sheetStartY = 0
+
+function onSheetTouchStart(e: TouchEvent) {
+  const t = e.touches.item(0)
+  if (!t) return
+  sheetStartY = t.clientY
+  sheetDragging.value = true
+}
+function onSheetTouchMove(e: TouchEvent) {
+  if (!sheetDragging.value) return
+  const t = e.touches.item(0)
+  if (!t) return
+  const dy = t.clientY - sheetStartY
+  sheetDragY.value = dy > 0 ? dy : 0
+}
+function onSheetTouchEnd() {
+  if (!sheetDragging.value) return
+  sheetDragging.value = false
+  if (sheetDragY.value > 85) {
+    emit('close')
+  }
+  sheetDragY.value = 0
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && !showTrailer.value) {
+    e.preventDefault()
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeyDown))
+onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
 watch(
   () => `${props.item.media_type}:${props.item.tmdb_id}`,
@@ -76,11 +116,7 @@ const tmdbUrl = computed(
 const imdbUrl = computed(() =>
   details.value?.imdbId ? `https://www.imdb.com/title/${details.value.imdbId}` : null
 )
-const trailerUrl = computed(() =>
-  details.value?.trailerKey
-    ? `https://www.youtube.com/watch?v=${details.value.trailerKey}`
-    : null
-)
+const trailerKey = computed(() => details.value?.trailerKey ?? null)
 
 const flatrateProviders = computed(() => details.value?.providers?.flatrate ?? [])
 const rentProviders = computed(() => details.value?.providers?.rent ?? [])
@@ -113,24 +149,36 @@ function choose(action: SwipeAction) {
 </script>
 
 <template>
-  <div
+  <motion.div
+    :initial="{ opacity: 0 }"
+    :animate="{ opacity: 1 }"
+    :exit="{ opacity: 0 }"
+    :transition="{ duration: 0.18 }"
     class="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm sm:items-center sm:p-4"
     @click="emit('close')"
   >
     <motion.div
       :initial="{ y: 40, opacity: 0 }"
-      :animate="{ y: 0, opacity: 1 }"
-      :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
-      class="flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:rounded-[28px]"
+      :animate="{ y: sheetDragY, opacity: 1 }"
+      :exit="{ y: 44, opacity: 0 }"
+      :transition="sheetDragging ? { type: 'tween', duration: 0 } : { type: 'spring', stiffness: 320, damping: 28 }"
+      class="surface-glass flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:rounded-[28px]"
       @click.stop
     >
       <!-- Hero backdrop -->
       <div
-        class="relative h-48 shrink-0 w-full overflow-hidden"
+        class="relative h-48 shrink-0 w-full overflow-hidden touch-pan-x"
         :style="{
           background: `linear-gradient(155deg, ${item.accent ?? '#4f46e5'}, #09090b)`,
         }"
+        @touchstart="onSheetTouchStart"
+        @touchmove="onSheetTouchMove"
+        @touchend="onSheetTouchEnd"
+        @touchcancel="onSheetTouchEnd"
       >
+        <div
+          class="pointer-events-none absolute left-1/2 top-2.5 z-20 h-1 w-10 -translate-x-1/2 rounded-full bg-white/35 shadow sm:hidden"
+        />
         <img
           v-if="posterUrl(item.backdrop_path ?? item.poster_path)"
           :src="posterUrl(item.backdrop_path ?? item.poster_path)!"
@@ -191,7 +239,7 @@ function choose(action: SwipeAction) {
             </h3>
           </div>
           <span
-            class="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/60 px-2 py-1 text-xs font-semibold text-amber-300 backdrop-blur-md"
+            class="inline-flex shrink-0 items-center gap-1 rounded-full bg-black/60 px-2 py-1 text-xs font-semibold tabular-nums text-amber-300 backdrop-blur-md"
           >
             <Star class="h-3.5 w-3.5 fill-amber-300" />
             {{ Number(item.vote_average ?? 0).toFixed(1) }}
@@ -201,7 +249,7 @@ function choose(action: SwipeAction) {
 
       <!-- Scrollable body -->
       <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 no-scrollbar">
-        <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+        <div class="flex flex-wrap items-center gap-2 text-xs tabular-nums text-zinc-400">
           <span class="uppercase">{{
             item.media_type === 'tv' ? 'Series' : 'Movie'
           }}</span>
@@ -240,16 +288,15 @@ function choose(action: SwipeAction) {
 
         <!-- External quick links -->
         <div v-if="item.source !== 'mock'" class="flex flex-wrap gap-2">
-          <a
-            v-if="trailerUrl"
-            :href="trailerUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+          <button
+            v-if="trailerKey"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 active:scale-95"
+            @click="showTrailer = true"
           >
             <Play class="h-3.5 w-3.5 fill-zinc-950" />
             Watch Trailer
-          </a>
+          </button>
           <a
             :href="tmdbUrl"
             target="_blank"
@@ -402,6 +449,17 @@ function choose(action: SwipeAction) {
             {{ currentAction === 'dislike' ? 'Passed' : 'Nope' }}
           </button>
           <button
+            v-if="showSkip"
+            type="button"
+            class="flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20"
+            title="Haven't seen (snooze 30 days)"
+            aria-label="Haven't seen"
+            @click="choose('skip')"
+          >
+            <EyeOff class="h-4 w-4" />
+            <span class="sr-only sm:not-sr-only">Unseen</span>
+          </button>
+          <button
             type="button"
             :aria-pressed="currentAction === 'watchlist'"
             class="flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition"
@@ -444,5 +502,14 @@ function choose(action: SwipeAction) {
         </div>
       </div>
     </motion.div>
-  </div>
+
+    <AnimatePresence>
+      <TrailerPlayerModal
+        v-if="showTrailer && trailerKey"
+        :trailer-key="trailerKey"
+        :title="item.title"
+        @close="showTrailer = false"
+      />
+    </AnimatePresence>
+  </motion.div>
 </template>

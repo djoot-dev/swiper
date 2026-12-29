@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { AnimatePresence } from 'motion-v'
 import {
   X,
@@ -10,18 +10,27 @@ import {
   Sparkles,
 } from 'lucide-vue-next'
 import type { MediaFilter, ScoredMediaItem, SwipeAction } from '../types'
+import { posterUrl } from '../lib/tmdb'
 import SwipeCard from './SwipeCard.vue'
 
-const props = defineProps<{
-  deck: ScoredMediaItem[]
-  canUndo: boolean
-  catalogMode: 'tmdb' | 'mock'
-  loading: boolean
-  loadingMore: boolean
-  hasMorePages: boolean
-  initialized: boolean
-  mediaFilter: MediaFilter
-}>()
+const props = withDefaults(
+  defineProps<{
+    deck: ScoredMediaItem[]
+    canUndo: boolean
+    catalogMode: 'tmdb' | 'mock'
+    loading: boolean
+    loadingMore: boolean
+    hasMorePages: boolean
+    initialized: boolean
+    mediaFilter: MediaFilter
+    shortcutsDisabled?: boolean
+    swipeCount?: number
+  }>(),
+  {
+    shortcutsDisabled: false,
+    swipeCount: 99,
+  }
+)
 
 const emit = defineEmits<{
   (e: 'swipe', item: ScoredMediaItem, action: SwipeAction): void
@@ -32,6 +41,45 @@ const emit = defineEmits<{
 
 const visibleCards = computed(() => props.deck.slice(0, 3))
 const topCard = computed(() => visibleCards.value[0] ?? null)
+const topCardKey = computed(() =>
+  topCard.value ? `${topCard.value.media_type}:${topCard.value.tmdb_id}` : ''
+)
+
+const dragState = ref<{ progress: number; intent: SwipeAction | null }>({
+  progress: 0,
+  intent: null,
+})
+const pendingAction = ref<{ key: string; action: SwipeAction } | null>(null)
+const cardDetailsOpen = ref(false)
+const preloadedUrls = new Set<string>()
+
+const showGestureLabels = computed(() => (props.swipeCount ?? 99) < 8)
+const ambientPoster = computed(() =>
+  topCard.value ? posterUrl(topCard.value.poster_path) : null
+)
+const ambientAccent = computed(() => topCard.value?.accent ?? '#4f46e5')
+
+watch(
+  () => props.deck.slice(0, 4),
+  (items) => {
+    if (typeof Image === 'undefined') return
+    for (const item of items) {
+      const url = posterUrl(item.poster_path)
+      if (!url || preloadedUrls.has(url)) continue
+      preloadedUrls.add(url)
+      const img = new Image()
+      img.referrerPolicy = 'no-referrer'
+      img.src = url
+    }
+  },
+  { immediate: true }
+)
+
+watch(topCardKey, () => {
+  dragState.value = { progress: 0, intent: null }
+  pendingAction.value = null
+  cardDetailsOpen.value = false
+})
 
 const showSkeleton = computed(
   () =>
@@ -48,14 +96,29 @@ const loadingLabel = computed(() => {
 })
 
 function triggerAction(action: SwipeAction) {
-  if (showSkeleton.value || !topCard.value) return
-  emit('swipe', topCard.value, action)
+  if (showSkeleton.value || !topCard.value || pendingAction.value) return
+  pendingAction.value = { key: topCardKey.value, action }
+}
+
+function handleCardSwipe(item: ScoredMediaItem, action: SwipeAction) {
+  const key = `${item.media_type}:${item.tmdb_id}`
+  if (pendingAction.value?.key === key) {
+    pendingAction.value = null
+  }
+  dragState.value = { progress: 0, intent: null }
+  emit('swipe', item, action)
+}
+
+function handleDragState(state: { progress: number; intent: SwipeAction | null }) {
+  dragState.value = state
 }
 
 function onKeyDown(e: KeyboardEvent) {
   if (
     e.target instanceof HTMLInputElement ||
-    e.target instanceof HTMLTextAreaElement
+    e.target instanceof HTMLTextAreaElement ||
+    props.shortcutsDisabled ||
+    cardDetailsOpen.value
   ) {
     return
   }
@@ -86,9 +149,35 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 </script>
 
 <template>
-  <div class="flex h-full flex-col items-center justify-between px-4 pb-2 pt-2">
+  <div class="relative flex h-full flex-col items-center justify-between overflow-hidden px-4 pb-2 pt-2">
+    <!-- Ambient cinema poster backdrop -->
+    <div
+      v-if="!showSkeleton && topCard"
+      class="pointer-events-none absolute inset-0 overflow-hidden"
+    >
+      <img
+        v-if="ambientPoster"
+        :key="ambientPoster"
+        :src="ambientPoster"
+        alt=""
+        aria-hidden="true"
+        referrerpolicy="no-referrer"
+        class="h-full w-full scale-125 object-cover opacity-25 blur-3xl transition-opacity duration-700"
+      />
+      <div
+        v-else
+        class="h-full w-full opacity-25 blur-3xl transition-colors duration-700"
+        :style="{
+          background: `radial-gradient(circle at 50% 35%, ${ambientAccent}, transparent 70%)`,
+        }"
+      />
+      <div
+        class="absolute inset-0 bg-gradient-to-b from-zinc-950/65 via-zinc-950/45 to-zinc-950"
+      />
+    </div>
+
     <!-- Card stack container -->
-    <div class="relative w-full max-w-[390px] flex-1 min-h-0">
+    <div class="relative z-10 w-full max-w-[390px] flex-1 min-h-0">
       <!-- Card-shaped skeleton while initializing, switching/tuning, or refilling an empty stack -->
       <div v-if="showSkeleton" class="relative h-full w-full">
         <!-- Back stack silhouettes -->
@@ -108,10 +197,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
           <!-- Top pills skeleton -->
           <div class="relative z-10 flex items-start justify-between p-4">
             <div class="flex items-center gap-1.5">
-              <div class="h-6 w-16 animate-pulse rounded-full bg-white/10" />
-              <div class="h-6 w-12 animate-pulse rounded-full bg-white/10" />
+              <div class="skeleton-shimmer h-6 w-16 rounded-full" />
+              <div class="skeleton-shimmer h-6 w-12 rounded-full" />
             </div>
-            <div class="h-8 w-8 animate-pulse rounded-full bg-white/10" />
+            <div class="skeleton-shimmer h-8 w-8 rounded-full" />
           </div>
 
           <!-- Center subtle status pill -->
@@ -126,24 +215,23 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 
           <!-- Bottom metadata skeleton -->
           <div class="relative z-10 space-y-3 p-5">
-            <div class="h-6 w-36 animate-pulse rounded-full bg-amber-400/10" />
+            <div class="skeleton-shimmer h-6 w-36 rounded-full" />
             <div class="space-y-2">
-              <div class="h-7 w-3/4 animate-pulse rounded-lg bg-white/12" />
+              <div class="skeleton-shimmer h-7 w-3/4 rounded-lg" />
               <div class="flex items-center gap-2">
-                <div class="h-3.5 w-10 animate-pulse rounded bg-white/10" />
-                <div class="h-3.5 w-14 animate-pulse rounded bg-white/10" />
-                <div class="h-3.5 w-8 animate-pulse rounded bg-white/10" />
+                <div class="skeleton-shimmer h-3.5 w-10 rounded" />
+                <div class="skeleton-shimmer h-3.5 w-14 rounded" />
+                <div class="skeleton-shimmer h-3.5 w-8 rounded" />
               </div>
             </div>
             <div class="flex gap-1.5">
-              <div class="h-5 w-16 animate-pulse rounded-full bg-white/10" />
-              <div class="h-5 w-20 animate-pulse rounded-full bg-white/10" />
-              <div class="h-5 w-14 animate-pulse rounded-full bg-white/10" />
+              <div class="skeleton-shimmer h-5 w-16 rounded-full" />
+              <div class="skeleton-shimmer h-5 w-20 rounded-full" />
+              <div class="skeleton-shimmer h-5 w-14 rounded-full" />
             </div>
             <div class="space-y-1.5 pt-0.5">
-              <div class="h-3 w-full animate-pulse rounded bg-white/8" />
-              <div class="h-3 w-5/6 animate-pulse rounded bg-white/8" />
-              <div class="h-3 w-2/3 animate-pulse rounded bg-white/8" />
+              <div class="skeleton-shimmer h-3 w-full rounded" />
+              <div class="skeleton-shimmer h-3 w-5/6 rounded" />
             </div>
           </div>
         </div>
@@ -170,7 +258,16 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
             :item="item"
             :is-top="idx === visibleCards.length - 1"
             :stack-index="visibleCards.length - 1 - idx"
-            @swipe="(action) => emit('swipe', item, action)"
+            :top-drag-progress="dragState.progress"
+            :programmatic-action="
+              pendingAction &&
+              pendingAction.key === `${item.media_type}:${item.tmdb_id}`
+                ? pendingAction.action
+                : null
+            "
+            @swipe="(action) => handleCardSwipe(item, action)"
+            @drag-state="handleDragState"
+            @details-change="(open) => { cardDetailsOpen = open }"
           />
         </AnimatePresence>
       </template>
@@ -222,62 +319,107 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
     </div>
 
     <!-- Action Bar -->
-    <div class="mt-4 flex w-full max-w-[390px] flex-col items-center gap-2">
-      <div class="flex items-center justify-center gap-3.5 sm:gap-4">
-        <button
-          type="button"
-          :disabled="showSkeleton || !canUndo"
-          class="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-zinc-900 text-zinc-300 shadow-lg transition hover:bg-zinc-800 active:scale-90 disabled:opacity-30"
-          aria-label="Undo last swipe"
-          title="Undo (Z)"
-          @click="emit('undo')"
-        >
-          <RotateCcw class="h-4 w-4" />
-        </button>
+    <div class="relative z-10 mt-4 flex w-full max-w-[390px] flex-col items-center gap-2">
+      <div class="flex items-start justify-center gap-3.5 sm:gap-4">
+        <div class="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            :disabled="showSkeleton || !canUndo"
+            class="mt-1.5 flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-zinc-900/90 text-zinc-300 shadow-lg transition hover:bg-zinc-800 active:scale-90 disabled:opacity-30"
+            aria-label="Undo last swipe"
+            title="Undo (Z)"
+            @click="emit('undo')"
+          >
+            <RotateCcw class="h-4 w-4" />
+          </button>
+          <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-zinc-500">
+            Undo
+          </span>
+        </div>
 
-        <button
-          type="button"
-          :disabled="showSkeleton || !topCard"
-          class="flex h-14 w-14 items-center justify-center rounded-full border border-rose-500/30 bg-rose-500/10 text-rose-400 shadow-lg transition hover:bg-rose-500/20 active:scale-90 disabled:opacity-30"
-          aria-label="Dislike"
-          title="Seen & Disliked (←)"
-          @click="triggerAction('dislike')"
-        >
-          <X class="h-6 w-6" />
-        </button>
+        <div class="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            :disabled="showSkeleton || !topCard"
+            class="flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            :class="
+              dragState.intent === 'dislike'
+                ? 'scale-110 border-rose-400 bg-rose-500/30 text-rose-200 ring-2 ring-rose-400/50 shadow-[0_0_24px_rgba(251,113,133,0.4)]'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20'
+            "
+            aria-label="Dislike"
+            title="Seen & Disliked (←)"
+            @click="triggerAction('dislike')"
+          >
+            <X class="h-6 w-6" />
+          </button>
+          <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-rose-400/90">
+            Nope
+          </span>
+        </div>
 
-        <button
-          type="button"
-          :disabled="showSkeleton || !topCard"
-          class="flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-300 shadow-lg transition hover:bg-amber-500/20 active:scale-90 disabled:opacity-30"
-          aria-label="Haven't seen (snooze 30 days)"
-          title="Haven't Seen · Snooze 30 days (↓)"
-          @click="triggerAction('skip')"
-        >
-          <EyeOff class="h-5 w-5" />
-        </button>
+        <div class="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            :disabled="showSkeleton || !topCard"
+            class="mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            :class="
+              dragState.intent === 'skip'
+                ? 'scale-110 border-amber-300 bg-amber-500/30 text-amber-100 ring-2 ring-amber-400/50 shadow-[0_0_22px_rgba(251,191,36,0.38)]'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+            "
+            aria-label="Haven't seen (snooze 30 days)"
+            title="Haven't Seen · Snooze 30 days (↓)"
+            @click="triggerAction('skip')"
+          >
+            <EyeOff class="h-5 w-5" />
+          </button>
+          <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-amber-300/90">
+            Unseen
+          </span>
+        </div>
 
-        <button
-          type="button"
-          :disabled="showSkeleton || !topCard"
-          class="flex h-12 w-12 items-center justify-center rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-300 shadow-lg transition hover:bg-sky-500/20 active:scale-90 disabled:opacity-30"
-          aria-label="Want to watch"
-          title="Want to Watch (↑)"
-          @click="triggerAction('watchlist')"
-        >
-          <Bookmark class="h-5 w-5" />
-        </button>
+        <div class="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            :disabled="showSkeleton || !topCard"
+            class="mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            :class="
+              dragState.intent === 'watchlist'
+                ? 'scale-110 border-sky-300 bg-sky-500/30 text-sky-100 ring-2 ring-sky-400/50 shadow-[0_0_22px_rgba(56,189,248,0.38)]'
+                : 'border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+            "
+            aria-label="Want to watch"
+            title="Want to Watch (↑)"
+            @click="triggerAction('watchlist')"
+          >
+            <Bookmark class="h-5 w-5" />
+          </button>
+          <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-sky-300/90">
+            Watch
+          </span>
+        </div>
 
-        <button
-          type="button"
-          :disabled="showSkeleton || !topCard"
-          class="flex h-14 w-14 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shadow-lg transition hover:bg-emerald-500/20 active:scale-90 disabled:opacity-30"
-          aria-label="Like"
-          title="Seen & Liked (→)"
-          @click="triggerAction('like')"
-        >
-          <Heart class="h-6 w-6" />
-        </button>
+        <div class="flex flex-col items-center gap-1">
+          <button
+            type="button"
+            :disabled="showSkeleton || !topCard"
+            class="flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            :class="
+              dragState.intent === 'like'
+                ? 'scale-110 border-emerald-300 bg-emerald-500/30 text-emerald-100 ring-2 ring-emerald-400/50 shadow-[0_0_24px_rgba(52,211,153,0.4)]'
+                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20'
+            "
+            aria-label="Like"
+            title="Seen & Liked (→)"
+            @click="triggerAction('like')"
+          >
+            <Heart class="h-6 w-6" />
+          </button>
+          <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-emerald-400/90">
+            Like
+          </span>
+        </div>
       </div>
 
       <p class="text-[11px] text-zinc-500">

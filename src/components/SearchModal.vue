@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { motion } from 'motion-v'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   Search,
   X,
@@ -78,7 +78,42 @@ watch([query, mediaFilter], () => {
   }, 300)
 })
 
+const sheetDragY = ref(0)
+const sheetDragging = ref(false)
+let sheetStartY = 0
+
+function onSheetTouchStart(e: TouchEvent) {
+  const t = e.touches.item(0)
+  if (!t) return
+  sheetStartY = t.clientY
+  sheetDragging.value = true
+}
+function onSheetTouchMove(e: TouchEvent) {
+  if (!sheetDragging.value) return
+  const t = e.touches.item(0)
+  if (!t) return
+  const dy = t.clientY - sheetStartY
+  sheetDragY.value = dy > 0 ? dy : 0
+}
+function onSheetTouchEnd() {
+  if (!sheetDragging.value) return
+  sheetDragging.value = false
+  if (sheetDragY.value > 85) {
+    emit('close')
+  }
+  sheetDragY.value = 0
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && !selectedItem.value) {
+    e.preventDefault()
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeyDown))
 onUnmounted(() => {
+  window.removeEventListener('keydown', onKeyDown)
   if (debounceTimer) clearTimeout(debounceTimer)
 })
 
@@ -99,19 +134,31 @@ function onRemove(item: MediaItem) {
 </script>
 
 <template>
-  <div
+  <motion.div
+    :initial="{ opacity: 0 }"
+    :animate="{ opacity: 1 }"
+    :exit="{ opacity: 0 }"
+    :transition="{ duration: 0.18 }"
     class="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm sm:items-center sm:p-4"
     @click="emit('close')"
   >
     <motion.div
       :initial="{ y: 36, opacity: 0 }"
-      :animate="{ y: 0, opacity: 1 }"
-      :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
-      class="flex h-[82dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:h-[620px] sm:rounded-[28px]"
+      :animate="{ y: sheetDragY, opacity: 1 }"
+      :exit="{ y: 40, opacity: 0 }"
+      :transition="sheetDragging ? { type: 'tween', duration: 0 } : { type: 'spring', stiffness: 320, damping: 28 }"
+      class="surface-glass flex h-[82dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:h-[620px] sm:rounded-[28px]"
       @click.stop
     >
       <!-- Header -->
-      <div class="shrink-0 space-y-3 border-b border-white/10 p-4">
+      <div
+        class="shrink-0 space-y-3 border-b border-white/10 px-4 pb-4 pt-2.5 sm:pt-4"
+        @touchstart="onSheetTouchStart"
+        @touchmove="onSheetTouchMove"
+        @touchend="onSheetTouchEnd"
+        @touchcancel="onSheetTouchEnd"
+      >
+        <div class="mx-auto h-1 w-10 rounded-full bg-white/20 sm:hidden" />
         <div class="flex items-center justify-between gap-2">
           <div>
             <p class="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
@@ -296,14 +343,16 @@ function onRemove(item: MediaItem) {
       </div>
     </motion.div>
 
-    <MediaDetailModal
-      v-if="selectedItem"
-      :item="selectedItem"
-      :current-action="actionFor(selectedItem)"
-      :show-remove="true"
-      @close="selectedItem = null"
-      @action="onAction"
-      @remove="onRemove"
-    />
-  </div>
+    <AnimatePresence>
+      <MediaDetailModal
+        v-if="selectedItem"
+        :item="selectedItem"
+        :current-action="actionFor(selectedItem)"
+        :show-remove="true"
+        @close="selectedItem = null"
+        @action="onAction"
+        @remove="onRemove"
+      />
+    </AnimatePresence>
+  </motion.div>
 </template>

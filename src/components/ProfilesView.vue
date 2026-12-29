@@ -320,22 +320,22 @@ async function copyCode(code: string) {
         </div>
         <div
           v-else
-          class="h-6 w-16 animate-pulse rounded-full bg-white/10"
+          class="skeleton-shimmer h-6 w-16 rounded-full"
         />
       </div>
 
       <div v-if="loading" class="mt-4 space-y-3">
         <div v-for="n in 3" :key="n" class="space-y-1.5">
           <div class="flex items-center justify-between">
-            <div class="h-3 w-20 animate-pulse rounded bg-white/10" />
-            <div class="h-3 w-8 animate-pulse rounded bg-white/8" />
+            <div class="skeleton-shimmer h-3 w-20 rounded" />
+            <div class="skeleton-shimmer h-3 w-8 rounded" />
           </div>
-          <div class="h-1.5 w-full animate-pulse rounded-full bg-zinc-800" />
+          <div class="skeleton-shimmer h-1.5 w-full rounded-full" />
         </div>
         <div class="flex flex-wrap gap-1.5 pt-1">
-          <div class="h-5 w-20 animate-pulse rounded-full bg-white/10" />
-          <div class="h-5 w-24 animate-pulse rounded-full bg-white/10" />
-          <div class="h-5 w-16 animate-pulse rounded-full bg-white/10" />
+          <div class="skeleton-shimmer h-5 w-20 rounded-full" />
+          <div class="skeleton-shimmer h-5 w-24 rounded-full" />
+          <div class="skeleton-shimmer h-5 w-16 rounded-full" />
         </div>
       </div>
 
@@ -420,10 +420,10 @@ async function copyCode(code: string) {
           :key="n"
           class="flex items-center gap-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-3.5"
         >
-          <div class="h-10 w-10 shrink-0 animate-pulse rounded-xl bg-white/10" />
+          <div class="skeleton-shimmer h-10 w-10 shrink-0 rounded-xl" />
           <div class="min-w-0 flex-1 space-y-1.5">
-            <div class="h-3.5 w-32 animate-pulse rounded bg-white/12" />
-            <div class="h-2.5 w-44 animate-pulse rounded bg-white/8" />
+            <div class="skeleton-shimmer h-3.5 w-32 rounded" />
+            <div class="skeleton-shimmer h-2.5 w-44 rounded" />
           </div>
         </div>
       </template>
@@ -515,10 +515,10 @@ async function copyCode(code: string) {
       v-if="activeProfile?.type === 'shared' && loading && members.length === 0"
       class="space-y-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4"
     >
-      <div class="h-3 w-36 animate-pulse rounded bg-white/10" />
+      <div class="skeleton-shimmer h-3 w-36 rounded" />
       <div class="flex flex-wrap gap-2">
-        <div class="h-6 w-20 animate-pulse rounded-full bg-white/10" />
-        <div class="h-6 w-24 animate-pulse rounded-full bg-white/10" />
+        <div class="skeleton-shimmer h-6 w-20 rounded-full" />
+        <div class="skeleton-shimmer h-6 w-24 rounded-full" />
       </div>
     </section>
     <section

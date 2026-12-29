@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onUnmounted, ref, watch } from 'vue'
 import type { RealtimeChannel } from '@supabase/supabase-js'
+import { AnimatePresence, motion } from 'motion-v'
 import {
   Bookmark,
   Clapperboard,
@@ -16,6 +17,7 @@ import {
   Shuffle,
   Trophy,
   X,
+  ArrowUpDown,
 } from 'lucide-vue-next'
 import type {
   MediaFilter,
@@ -74,6 +76,24 @@ const matchFilter = ref<'all' | 'watch_together' | 'both_loved'>('all')
 const searchQuery = ref('')
 const mediaFilter = ref<MediaFilter>('both')
 const sortBy = ref<'recent' | 'rating' | 'year' | 'title'>('recent')
+const showSortMenu = ref(false)
+
+const SORT_OPTIONS: Array<{ value: 'recent' | 'rating' | 'year' | 'title'; label: string }> = [
+  { value: 'recent', label: 'Recent' },
+  { value: 'rating', label: 'Rating' },
+  { value: 'year', label: 'Year' },
+  { value: 'title', label: 'A–Z' },
+]
+
+const sortLabel = computed(
+  () => SORT_OPTIONS.find((o) => o.value === sortBy.value)?.label ?? 'Recent'
+)
+
+function clearLibraryFilters() {
+  searchQuery.value = ''
+  mediaFilter.value = 'both'
+  matchFilter.value = 'all'
+}
 
 const selectedMedia = ref<MediaItem | null>(null)
 
@@ -476,12 +496,12 @@ function onDetailRemove(item: MediaItem) {
     <!-- Loading Skeleton -->
     <template v-if="loading || !activeProfile">
       <div class="mb-2.5 grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-zinc-900/80 p-1">
-        <div class="h-8 animate-pulse rounded-xl bg-white/10" />
-        <div class="h-8 animate-pulse rounded-xl bg-white/[0.04]" />
+        <div class="skeleton-shimmer h-8 rounded-xl" />
+        <div class="skeleton-shimmer h-8 rounded-xl opacity-40" />
       </div>
       <div class="mb-3 flex items-center gap-2">
-        <div class="h-8 flex-1 animate-pulse rounded-xl border border-white/10 bg-zinc-900/70" />
-        <div class="h-8 w-20 animate-pulse rounded-xl border border-white/10 bg-zinc-900/70" />
+        <div class="skeleton-shimmer h-8 flex-1 rounded-xl border border-white/10" />
+        <div class="skeleton-shimmer h-8 w-20 rounded-xl border border-white/10" />
       </div>
       <div class="space-y-3">
         <div
@@ -489,11 +509,11 @@ function onDetailRemove(item: MediaItem) {
           :key="n"
           class="flex items-center gap-3 rounded-2xl border border-white/10 bg-zinc-900/70 p-3"
         >
-          <div class="h-16 w-12 shrink-0 animate-pulse rounded-xl bg-white/10" />
+          <div class="skeleton-shimmer h-16 w-12 shrink-0 rounded-xl" />
           <div class="min-w-0 flex-1 space-y-2">
-            <div class="h-2.5 w-24 animate-pulse rounded bg-white/10" />
-            <div class="h-4 w-3/4 animate-pulse rounded bg-white/12" />
-            <div class="h-2.5 w-1/2 animate-pulse rounded bg-white/8" />
+            <div class="skeleton-shimmer h-2.5 w-24 rounded" />
+            <div class="skeleton-shimmer h-4 w-3/4 rounded" />
+            <div class="skeleton-shimmer h-2.5 w-1/2 rounded" />
           </div>
         </div>
       </div>
@@ -502,55 +522,73 @@ function onDetailRemove(item: MediaItem) {
     <template v-else>
     <!-- Segmented control -->
     <div
-      class="mb-2.5 grid rounded-2xl border border-white/10 bg-zinc-900/80 p-1 text-xs font-semibold"
+      class="surface-glass mb-2.5 grid rounded-2xl border border-white/10 bg-zinc-900/80 p-1 text-xs font-semibold"
       :class="activeProfile?.type === 'shared' ? 'grid-cols-3' : 'grid-cols-2'"
     >
       <button
         v-if="activeProfile?.type === 'shared'"
         type="button"
-        class="flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
+        class="relative flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
         :class="
           subTab === 'matches'
-            ? 'bg-emerald-500/20 text-emerald-200'
+            ? 'text-emerald-200'
             : 'text-zinc-400 hover:text-zinc-200'
         "
         @click="subTab = 'matches'"
       >
-        <Users class="h-3.5 w-3.5" />
-        Matches ({{ matches.length }})
+        <motion.span
+          v-if="subTab === 'matches'"
+          layout-id="library-subtab-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute inset-0 rounded-xl bg-emerald-500/20 ring-1 ring-inset ring-emerald-400/25"
+        />
+        <Users class="relative z-10 h-3.5 w-3.5" />
+        <span class="relative z-10 tabular-nums">Matches ({{ matches.length }})</span>
       </button>
 
       <button
         type="button"
-        class="flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
+        class="relative flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
         :class="
           subTab === 'watchlist'
-            ? 'bg-sky-500/20 text-sky-200'
+            ? 'text-sky-200'
             : 'text-zinc-400 hover:text-zinc-200'
         "
         @click="subTab = 'watchlist'"
       >
-        <Bookmark class="h-3.5 w-3.5" />
-        Watchlist ({{ watchlist.length }})
+        <motion.span
+          v-if="subTab === 'watchlist'"
+          layout-id="library-subtab-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute inset-0 rounded-xl bg-sky-500/20 ring-1 ring-inset ring-sky-400/25"
+        />
+        <Bookmark class="relative z-10 h-3.5 w-3.5" />
+        <span class="relative z-10 tabular-nums">Watchlist ({{ watchlist.length }})</span>
       </button>
 
       <button
         type="button"
-        class="flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
+        class="relative flex items-center justify-center gap-1.5 rounded-xl py-2 transition"
         :class="
           subTab === 'liked'
-            ? 'bg-rose-500/20 text-rose-200'
+            ? 'text-rose-200'
             : 'text-zinc-400 hover:text-zinc-200'
         "
         @click="subTab = 'liked'"
       >
-        <Heart class="h-3.5 w-3.5" />
-        Liked ({{ liked.length }})
+        <motion.span
+          v-if="subTab === 'liked'"
+          layout-id="library-subtab-pill"
+          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          class="absolute inset-0 rounded-xl bg-rose-500/20 ring-1 ring-inset ring-rose-400/25"
+        />
+        <Heart class="relative z-10 h-3.5 w-3.5" />
+        <span class="relative z-10 tabular-nums">Liked ({{ liked.length }})</span>
       </button>
     </div>
 
     <!-- Search + Sort -->
-    <div class="mb-2.5 flex items-center gap-2">
+    <div class="relative z-20 mb-2.5 flex items-center gap-2">
       <div class="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-white/10 bg-zinc-900/70 px-2.5 py-1.5">
         <Search class="h-3.5 w-3.5 shrink-0 text-zinc-500" />
         <input
@@ -559,17 +597,58 @@ function onDetailRemove(item: MediaItem) {
           placeholder="Filter by title or genre…"
           class="min-w-0 flex-1 bg-transparent text-xs text-white placeholder-zinc-500 outline-none"
         />
+        <button
+          v-if="searchQuery"
+          type="button"
+          class="text-zinc-500 transition hover:text-zinc-200"
+          aria-label="Clear search"
+          @click="searchQuery = ''"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
       </div>
-      <select
-        v-model="sortBy"
-        aria-label="Sort list"
-        class="shrink-0 rounded-xl border border-white/10 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 outline-none"
-      >
-        <option value="recent">Recent</option>
-        <option value="rating">Rating</option>
-        <option value="year">Year</option>
-        <option value="title">A–Z</option>
-      </select>
+      <div class="relative shrink-0">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800"
+          aria-label="Sort list"
+          @click="showSortMenu = !showSortMenu"
+        >
+          <ArrowUpDown class="h-3 w-3 text-amber-300" />
+          <span>{{ sortLabel }}</span>
+        </button>
+        <div
+          v-if="showSortMenu"
+          class="fixed inset-0 z-10"
+          @click="showSortMenu = false"
+        />
+        <AnimatePresence>
+          <motion.div
+            v-if="showSortMenu"
+            :initial="{ opacity: 0, y: -6, scale: 0.96 }"
+            :animate="{ opacity: 1, y: 0, scale: 1 }"
+            :exit="{ opacity: 0, y: -6, scale: 0.96 }"
+            :transition="{ duration: 0.14 }"
+            class="surface-glass absolute right-0 top-9 z-20 w-32 origin-top-right rounded-xl border border-white/10 bg-zinc-900/95 p-1 shadow-2xl backdrop-blur-xl"
+          >
+            <button
+              v-for="opt in SORT_OPTIONS"
+              :key="opt.value"
+              type="button"
+              class="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition"
+              :class="
+                sortBy === opt.value
+                  ? 'bg-amber-400/15 text-amber-200'
+                  : 'text-zinc-300 hover:bg-white/5'
+              "
+              @click="sortBy = opt.value; showSortMenu = false"
+            >
+              <span>{{ opt.label }}</span>
+              <Check v-if="sortBy === opt.value" class="h-3 w-3 text-amber-300" />
+            </button>
+          </motion.div>
+        </AnimatePresence>
+      </div>
     </div>
 
     <!-- Single Movie Night entry point (Matches in shared, Watchlist/Liked in personal) -->
@@ -767,6 +846,14 @@ function onDetailRemove(item: MediaItem) {
             <strong>Like</strong> picks across everyone's profiles show up here
             automatically.
           </p>
+          <button
+            v-if="matches.length > 0"
+            type="button"
+            class="mt-4 rounded-xl bg-white/10 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/15"
+            @click="clearLibraryFilters"
+          >
+            Clear filters
+          </button>
         </div>
 
         <div v-else class="space-y-3">
@@ -866,6 +953,14 @@ function onDetailRemove(item: MediaItem) {
                 : 'Swipe right on favorites to teach your recommendation engine.'
             }}
           </p>
+          <button
+            v-if="searchQuery.trim() || mediaFilter !== 'both'"
+            type="button"
+            class="mt-4 rounded-xl bg-white/10 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/15"
+            @click="clearLibraryFilters"
+          >
+            Clear filters
+          </button>
         </div>
 
         <div v-else class="space-y-3">
@@ -951,15 +1046,17 @@ function onDetailRemove(item: MediaItem) {
     </template>
 
     <!-- Detail Modal -->
-    <MediaDetailModal
-      v-if="selectedMedia"
-      :item="selectedMedia"
-      :current-action="myActionByKey.get(`${selectedMedia.media_type}:${selectedMedia.tmdb_id}`) ?? null"
-      :show-remove="true"
-      @close="selectedMedia = null"
-      @action="onDetailAction"
-      @remove="onDetailRemove"
-    />
+    <AnimatePresence>
+      <MediaDetailModal
+        v-if="selectedMedia"
+        :item="selectedMedia"
+        :current-action="myActionByKey.get(`${selectedMedia.media_type}:${selectedMedia.tmdb_id}`) ?? null"
+        :show-remove="true"
+        @close="selectedMedia = null"
+        @action="onDetailAction"
+        @remove="onDetailRemove"
+      />
+    </AnimatePresence>
 
     <!-- Live Movie Night Modal -->
     <MovieNightModal

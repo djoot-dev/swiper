@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { motion } from 'motion-v'
 import { SlidersHorizontal, X, Sparkles, Check } from 'lucide-vue-next'
 import type { DiscoveryFilters, EraFilter } from '../types'
@@ -121,41 +121,91 @@ function submit() {
     watchProviders: [...watchProviders.value],
   })
 }
+
+const sheetDragY = ref(0)
+const sheetDragging = ref(false)
+let sheetStartY = 0
+
+function onSheetTouchStart(e: TouchEvent) {
+  const t = e.touches.item(0)
+  if (!t) return
+  sheetStartY = t.clientY
+  sheetDragging.value = true
+}
+function onSheetTouchMove(e: TouchEvent) {
+  if (!sheetDragging.value) return
+  const t = e.touches.item(0)
+  if (!t) return
+  const dy = t.clientY - sheetStartY
+  sheetDragY.value = dy > 0 ? dy : 0
+}
+function onSheetTouchEnd() {
+  if (!sheetDragging.value) return
+  sheetDragging.value = false
+  if (sheetDragY.value > 85) {
+    emit('close')
+  }
+  sheetDragY.value = 0
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeyDown))
+onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
 </script>
 
 <template>
-  <div
+  <motion.div
+    :initial="{ opacity: 0 }"
+    :animate="{ opacity: 1 }"
+    :exit="{ opacity: 0 }"
+    :transition="{ duration: 0.18 }"
     class="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4"
     @click="emit('close')"
   >
     <motion.div
       :initial="{ y: 36, opacity: 0 }"
-      :animate="{ y: 0, opacity: 1 }"
-      :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
-      class="flex max-h-[86dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:rounded-[28px]"
+      :animate="{ y: sheetDragY, opacity: 1 }"
+      :exit="{ y: 40, opacity: 0 }"
+      :transition="sheetDragging ? { type: 'tween', duration: 0 } : { type: 'spring', stiffness: 320, damping: 28 }"
+      class="surface-glass flex max-h-[86dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border border-white/10 bg-zinc-900 shadow-2xl sm:rounded-[28px]"
       @click.stop
     >
-      <div class="shrink-0 flex items-start justify-between gap-3 border-b border-white/10 p-5 pb-4">
-        <div>
-          <p class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-400">
-            <SlidersHorizontal class="h-3.5 w-3.5" />
-            Tune Your Deck
-          </p>
-          <h3 class="mt-0.5 text-lg font-bold text-white">
-            Vibes &amp; Filters
-          </h3>
-          <p class="mt-1 text-xs text-zinc-400">
-            Boost genres and narrow by era, runtime, language, or streaming service.
-          </p>
+      <div
+        class="shrink-0 touch-pan-x border-b border-white/10 px-5 pb-4 pt-2.5 sm:pt-5"
+        @touchstart="onSheetTouchStart"
+        @touchmove="onSheetTouchMove"
+        @touchend="onSheetTouchEnd"
+        @touchcancel="onSheetTouchEnd"
+      >
+        <div class="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20 sm:hidden" />
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <p class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              Tune Your Deck
+            </p>
+            <h3 class="mt-0.5 text-lg font-bold text-white">
+              Vibes &amp; Filters
+            </h3>
+            <p class="mt-1 text-xs text-zinc-400">
+              Boost genres and narrow by era, runtime, language, or streaming service.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-300"
+            aria-label="Close filters"
+            @click="emit('close')"
+          >
+            <X class="h-4 w-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-zinc-300"
-          aria-label="Close filters"
-          @click="emit('close')"
-        >
-          <X class="h-4 w-4" />
-        </button>
       </div>
 
       <div class="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 no-scrollbar">
@@ -312,5 +362,5 @@ function submit() {
         </button>
       </div>
     </motion.div>
-  </div>
+  </motion.div>
 </template>
