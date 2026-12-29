@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { AnimatePresence, motion } from 'motion-v'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  AnimatePresence,
+  animate,
+  motion,
+  useMotionTemplate,
+  useMotionValue,
+  useTransform,
+  type AnimationPlaybackControls,
+  type MotionValue,
+} from 'motion-v'
 import {
   Star,
   Clock,
@@ -12,7 +21,7 @@ import {
 } from 'lucide-vue-next'
 import type { MediaItem, ScoredMediaItem, SwipeAction } from '../types'
 import { posterUrl } from '../lib/tmdb'
-import { hapticConfirm, hapticTick } from '../lib/haptics'
+import { hapticArmed, hapticSwipe, hapticTick } from '../lib/haptics'
 import MediaDetailModal from './MediaDetailModal.vue'
 
 const props = withDefaults(
@@ -20,26 +29,160 @@ const props = withDefaults(
     item: ScoredMediaItem
     isTop: boolean
     stackIndex: number
-    topDragProgress?: number
+    topDragProgressMv?: MotionValue<number>
     programmaticAction?: SwipeAction | null
+    undoAction?: SwipeAction | null
   }>(),
   {
-    topDragProgress: 0,
+    topDragProgressMv: undefined,
     programmaticAction: null,
+    undoAction: null,
   }
 )
 
+const fallbackProgressMv = useMotionValue(0)
+const sharedProgressMv = computed(() => props.topDragProgressMv ?? fallbackProgressMv)
+
 const emit = defineEmits<{
   (e: 'swipe', action: SwipeAction): void
-  (e: 'dragState', state: { progress: number; intent: SwipeAction | null }): void
+  (e: 'dragState', state: { intent: SwipeAction | null; armed: boolean }): void
   (e: 'detailsChange', open: boolean): void
+  (e: 'undoConsumed'): void
 }>()
 
+const cardElRef = ref<HTMLElement | null>(null)
 const showDetails = ref(false)
-const dragOffset = ref({ x: 0, y: 0 })
 const isDragging = ref(false)
 const posterLoaded = ref(false)
 const posterImgRef = ref<HTMLImageElement | null>(null)
+const activeIntent = ref<SwipeAction | null>(null)
+const isArmed = ref(false)
+
+// Per-card MotionValues: updated directly on touchmove/pointermove (zero Vue re-renders per frame)
+const motionX = useMotionValue(0)
+const motionY = useMotionValue(0)
+const motionRotate = useMotionValue(0)
+const motionScale = useMotionValue(1)
+const motionOpacity = useMotionValue(1)
+const stampOpacityMV = useMotionValue(0)
+
+// Derived poster counter-parallax (subtle depth on drag)
+const posterX = useTransform(motionX, (v) => clamp(-v * 0.05, -8, 8))
+const posterY = useTransform(motionY, (v) => clamp(-v * 0.05, -8, 8))
+const posterTransform = useMotionTemplate`translate3d(${posterX}px, ${posterY}px, 0) scale(1.06)`
+
+// Derived 3D specular sheen highlight
+const sheenCx = useTransform(motionX, (v) => 50 + clamp(v / 180, -1, 1) * 38)
+const sheenCy = useTransform(motionY, (v) => 35 + clamp(v / 180, -1, 1) * 30)
+const sheenOpacity = useTransform([motionX, motionY], (values: number[]) => {
+  const nx = clamp((values[0] ?? 0) / 180, -1, 1)
+  const ny = clamp((values[1] ?? 0) / 180, -1, 1)
+  return Math.min(0.18, Math.hypot(nx, ny) * 0.22)
+})
+const sheenBackground = useMotionTemplate`radial-gradient(circle at ${sheenCx}% ${sheenCy}%, rgba(254, 243, 199, 0.9), rgba(255, 255, 255, 0.12) 42%, transparent 72%)`
+
+let activeAnims: AnimationPlaybackControls[] = []
+function stopActiveAnims() {
+  for (const ctrl of activeAnims) ctrl.stop()
+  activeAnims = []
+}
+
+function getStackRestTarget(idx: number, p: number) {
+  const clampedP = clamp(p, 0, 1)
+  if (idx === 0) {
+    return { x: 0, y: 0, rotate: 0, scale: 1, opacity: 1 }
+  }
+  if (idx === 1) {
+    return {
+      x: 0,
+      y: 10 * (1 - clampedP),
+      rotate: -1.5 * (1 - clampedP),
+      scale: 0.955 + 0.045 * clampedP,
+      opacity: 0.75 + 0.25 * clampedP,
+    }
+  }
+  return {
+    x: 0,
+    y: 20 - 10 * clampedP,
+    rotate: 1.5 - 3 * clampedP,
+    scale: 0.91 + 0.045 * clampedP,
+    opacity: 0.5 + 0.25 * clampedP,
+  }
+}
+
+function applyStackInstant(idx: number, p: number) {
+  if (isDragging.value || swipeCommitted) return
+  const t = getStackRestTarget(idx, p)
+  motionX.set(t.x)
+  motionY.set(t.y)
+  motionRotate.set(t.rotate)
+  motionScale.set(t.scale)
+  motionOpacity.set(t.opacity)
+}
+
+function animateStackTo(idx: number, p: number) {
+  stopActiveAnims()
+  const t = getStackRestTarget(idx, p)
+  const spring = { type: 'spring' as const, stiffness: 360, damping: 28 }
+  activeAnims = [
+    animate(motionX, t.x, spring),
+    animate(motionY, t.y, spring),
+    animate(motionRotate, t.rotate, spring),
+    animate(motionScale, t.scale, spring),
+    animate(motionOpacity, t.opacity, spring),
+  ]
+}
+
+// Apply initial stack depth immediately on mount so back cards never flash at scale 1
+{
+  const initialRest = getStackRestTarget(props.stackIndex, sharedProgressMv.value.get())
+  motionY.set(initialRest.y)
+  motionRotate.set(initialRest.rotate)
+  motionScale.set(initialRest.scale)
+  motionOpacity.set(initialRest.opacity)
+}
+
+const unsubProgress = sharedProgressMv.value.on('change', (p) => {
+  if (!props.isTop && !swipeCommitted) {
+    stopActiveAnims()
+    applyStackInstant(props.stackIndex, p)
+  }
+})
+
+watch(
+  () => [props.stackIndex, props.isTop] as const,
+  ([nextIdx, nextIsTop], [prevIdx]) => {
+    if (swipeCommitted || isDragging.value) return
+    if (nextIdx !== prevIdx || nextIsTop) {
+      animateStackTo(nextIdx, nextIsTop ? 0 : sharedProgressMv.value.get())
+    }
+  }
+)
+
+// Capture the initial undo direction once on mount so the entering card
+// flies back in from the edge it was originally swiped toward.
+const initialUndoAction = props.undoAction
+const initialState = (() => {
+  if (initialUndoAction === 'like') {
+    return { x: 380, y: -20, rotate: 14, opacity: 0.2, scale: 0.96 }
+  }
+  if (initialUndoAction === 'dislike') {
+    return { x: -380, y: -20, rotate: -14, opacity: 0.2, scale: 0.96 }
+  }
+  if (initialUndoAction === 'watchlist') {
+    return { x: 0, y: -420, rotate: 0, opacity: 0.2, scale: 0.96 }
+  }
+  if (initialUndoAction === 'skip') {
+    return { x: 0, y: 380, rotate: 0, opacity: 0.2, scale: 0.96 }
+  }
+  return { scale: 0.92, opacity: 0, y: 24, x: 0, rotate: 0 }
+})()
+
+onMounted(() => {
+  if (initialUndoAction) {
+    emit('undoConsumed')
+  }
+})
 
 watch(showDetails, (open) => {
   emit('detailsChange', open)
@@ -48,55 +191,55 @@ watch(showDetails, (open) => {
 function onDetailAction(_item: MediaItem, action: SwipeAction) {
   showDetails.value = false
   nextTick(() => {
-    commitSwipe(action, 0, 0)
+    commitSwipe(action, 0, 0, 0, 0, true)
   })
 }
 
 const imageSrc = computed(() => posterUrl(props.item.poster_path))
 
+function resolveElement<T extends Element>(node: unknown): T | null {
+  if (node instanceof Element) return node as T
+  if (node && typeof node === 'object' && '$el' in node) {
+    const el = (node as { $el?: unknown }).$el
+    if (el instanceof Element) return el as T
+  }
+  return null
+}
+
 watch(
   imageSrc,
   () => {
-    posterLoaded.value = Boolean(posterImgRef.value?.complete && posterImgRef.value?.naturalWidth > 0)
+    const img = resolveElement<HTMLImageElement>(posterImgRef.value)
+    posterLoaded.value = Boolean(img?.complete && img?.naturalWidth > 0)
   },
   { immediate: true }
 )
 
-const activeIntent = computed<SwipeAction | null>(() => {
-  const { x, y } = dragOffset.value
-  if (Math.abs(x) < 36 && Math.abs(y) < 36) return null
-  if (Math.abs(x) >= Math.abs(y)) {
-    return x > 0 ? 'like' : 'dislike'
-  }
-  return y < 0 ? 'watchlist' : 'skip'
-})
-
-watch(activeIntent, (next, prev) => {
-  if (props.isTop && next && next !== prev && isDragging.value) {
-    hapticTick()
-  }
-})
-
-const stampOpacity = computed(() => {
-  const dist = Math.max(Math.abs(dragOffset.value.x), Math.abs(dragOffset.value.y))
-  return Math.min(1, Math.max(0, (dist - 28) / 90))
-})
-
 const edgeGlowClass = computed(() => {
   if (!props.isTop || !activeIntent.value) return ''
-  if (activeIntent.value === 'like') return 'ring-2 ring-emerald-400/70 shadow-[0_0_32px_rgba(52,211,153,0.35)]'
-  if (activeIntent.value === 'dislike') return 'ring-2 ring-rose-400/70 shadow-[0_0_32px_rgba(251,113,133,0.35)]'
-  if (activeIntent.value === 'watchlist') return 'ring-2 ring-sky-400/70 shadow-[0_0_32px_rgba(56,189,248,0.35)]'
-  return 'ring-2 ring-amber-400/70 shadow-[0_0_32px_rgba(251,191,36,0.35)]'
+  const strong = isArmed.value
+  if (activeIntent.value === 'like') {
+    return strong
+      ? 'ring-[3px] ring-emerald-400/95 shadow-[0_0_48px_rgba(52,211,153,0.55)]'
+      : 'ring-2 ring-emerald-400/70 shadow-[0_0_32px_rgba(52,211,153,0.35)]'
+  }
+  if (activeIntent.value === 'dislike') {
+    return strong
+      ? 'ring-[3px] ring-rose-400/95 shadow-[0_0_48px_rgba(251,113,133,0.55)]'
+      : 'ring-2 ring-rose-400/70 shadow-[0_0_32px_rgba(251,113,133,0.35)]'
+  }
+  if (activeIntent.value === 'watchlist') {
+    return strong
+      ? 'ring-[3px] ring-sky-400/95 shadow-[0_0_48px_rgba(56,189,248,0.55)]'
+      : 'ring-2 ring-sky-400/70 shadow-[0_0_32px_rgba(56,189,248,0.35)]'
+  }
+  return strong
+    ? 'ring-[3px] ring-amber-400/95 shadow-[0_0_48px_rgba(251,191,36,0.55)]'
+    : 'ring-2 ring-amber-400/70 shadow-[0_0_32px_rgba(251,191,36,0.35)]'
 })
 
 const visibleGenres = computed(() => props.item.genres.slice(0, 3))
 const extraGenreCount = computed(() => Math.max(0, props.item.genres.length - 3))
-
-const rotation = computed(() => {
-  if (!props.isTop) return 0
-  return Math.max(-16, Math.min(16, dragOffset.value.x * 0.045))
-})
 
 const cardStyle = computed(() => {
   const accent = props.item.accent ?? '#4f46e5'
@@ -114,39 +257,120 @@ let lastMoveTime = 0
 let vx = 0
 let vy = 0
 let moved = false
+let grabTorque = 0.55
+let lastEmittedIntent: SwipeAction | null = null
+let lastEmittedArmed = false
 let activePointerId: number | null = null
 let activeTouchId: number | null = null
 let lastTouchTime = 0
 let swipeCommitted = false
 let commitTimer: number | null = null
+let anticipationTimer: number | null = null
 const isExiting = ref(false)
-const exitOffset = ref({ x: 0, y: 0 })
-
-function emitDragState(x: number, y: number) {
-  if (!props.isTop) return
-  const progress = Math.min(1, Math.hypot(x, y) / 140)
-  let intent: SwipeAction | null = null
-  if (Math.abs(x) >= 36 || Math.abs(y) >= 36) {
-    if (Math.abs(x) >= Math.abs(y)) intent = x > 0 ? 'like' : 'dislike'
-    else intent = y < 0 ? 'watchlist' : 'skip'
-  }
-  emit('dragState', { progress, intent })
-}
-
-function resetDragState() {
-  dragOffset.value = { x: 0, y: 0 }
-  emitDragState(0, 0)
-}
+const exitDelta = ref({ x: 0, y: 0, rotate: 0, duration: 0.22 })
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val))
 }
 
-function computeExitOffset(action: SwipeAction, x: number, y: number): { x: number; y: number } {
-  if (action === 'like') return { x: 460, y: clamp(y * 1.4, -180, 180) }
-  if (action === 'dislike') return { x: -460, y: clamp(y * 1.4, -180, 180) }
-  if (action === 'watchlist') return { x: clamp(x * 1.4, -180, 180), y: -500 }
-  return { x: clamp(x * 1.4, -180, 180), y: 460 }
+function updateGrabTorque(clientY: number, target?: EventTarget | null) {
+  const el =
+    target instanceof HTMLElement
+      ? target
+      : resolveElement<HTMLElement>(cardElRef.value)
+  if (!el || typeof el.getBoundingClientRect !== 'function') {
+    grabTorque = 0.55
+    return
+  }
+  const rect = el.getBoundingClientRect()
+  if (rect.height <= 0) {
+    grabTorque = 0.55
+    return
+  }
+  const grabYRatio = clamp((clientY - rect.top) / rect.height, 0, 1)
+  grabTorque = 1 - grabYRatio * 1.4
+}
+
+function getIntentForOffset(x: number, y: number): SwipeAction | null {
+  if (Math.abs(x) < 36 && Math.abs(y) < 36) return null
+  if (Math.abs(x) >= Math.abs(y)) return x > 0 ? 'like' : 'dislike'
+  return y < 0 ? 'watchlist' : 'skip'
+}
+
+function applyDragFrame(dx: number, dy: number) {
+  if (!props.isTop) return
+  motionX.set(dx)
+  motionY.set(dy)
+  motionRotate.set(clamp(dx * 0.055 * grabTorque, -18, 18))
+
+  const dist = Math.max(Math.abs(dx), Math.abs(dy))
+  stampOpacityMV.set(clamp((dist - 28) / 90, 0, 1))
+  sharedProgressMv.value.set(clamp(Math.hypot(dx, dy) / 140, 0, 1))
+
+  const intent = getIntentForOffset(dx, dy)
+  const armed = Math.abs(dx) > 95 || Math.abs(dy) > 95
+
+  if (intent !== lastEmittedIntent || armed !== lastEmittedArmed) {
+    if (isDragging.value) {
+      if (intent && intent !== lastEmittedIntent) {
+        hapticTick()
+      } else if (armed && !lastEmittedArmed) {
+        hapticArmed()
+      }
+    }
+    lastEmittedIntent = intent
+    lastEmittedArmed = armed
+    activeIntent.value = intent
+    isArmed.value = armed
+    emit('dragState', { intent, armed })
+  }
+}
+
+function setDiscreteDragState(intent: SwipeAction | null, armed: boolean) {
+  if (intent !== lastEmittedIntent || armed !== lastEmittedArmed) {
+    lastEmittedIntent = intent
+    lastEmittedArmed = armed
+    activeIntent.value = intent
+    isArmed.value = armed
+    emit('dragState', { intent, armed })
+  }
+}
+
+function resetDragState() {
+  stopActiveAnims()
+  const spring = { type: 'spring' as const, stiffness: 380, damping: 28 }
+  activeAnims = [
+    animate(motionX, 0, spring),
+    animate(motionY, 0, spring),
+    animate(motionRotate, 0, spring),
+    animate(stampOpacityMV, 0, { duration: 0.16 }),
+    animate(sharedProgressMv.value, 0, spring),
+  ]
+  setDiscreteDragState(null, false)
+}
+
+function computeExitPlan(
+  action: SwipeAction,
+  x: number,
+  y: number,
+  velX: number,
+  velY: number,
+  currentRotate: number
+): { x: number; y: number; rotate: number; duration: number } {
+  const speed = Math.hypot(velX, velY)
+  const distBoost = clamp((speed - 300) / 1400, 0, 1)
+  const dist = 480 + distBoost * 200
+  const duration = clamp(0.24 - distBoost * 0.1, 0.14, 0.24)
+  if (action === 'like') {
+    return { x: dist, y: clamp(y * 1.4 + velY * 0.08, -220, 220), rotate: currentRotate + 14, duration }
+  }
+  if (action === 'dislike') {
+    return { x: -dist, y: clamp(y * 1.4 + velY * 0.08, -220, 220), rotate: currentRotate - 14, duration }
+  }
+  if (action === 'watchlist') {
+    return { x: clamp(x * 1.4 + velX * 0.08, -220, 220), y: -(dist + 40), rotate: currentRotate * 0.5, duration }
+  }
+  return { x: clamp(x * 1.4 + velX * 0.08, -220, 220), y: dist, rotate: currentRotate * 0.5, duration }
 }
 
 function cleanupPointerListeners() {
@@ -164,14 +388,21 @@ function cleanupTouchListeners() {
 }
 
 function cleanupAllListeners() {
+  unsubProgress()
+  stopActiveAnims()
   cleanupPointerListeners()
   cleanupTouchListeners()
   if (commitTimer !== null) {
     window.clearTimeout(commitTimer)
     commitTimer = null
   }
+  if (anticipationTimer !== null) {
+    window.clearTimeout(anticipationTimer)
+    anticipationTimer = null
+  }
   if (props.isTop) {
-    emit('dragState', { progress: 0, intent: null })
+    sharedProgressMv.value.set(0)
+    emit('dragState', { intent: null, armed: false })
   }
 }
 
@@ -195,28 +426,70 @@ function resolveSwipeAction(x: number, y: number, velX = 0, velY = 0): SwipeActi
   return null
 }
 
-function commitSwipe(action: SwipeAction, releaseX = dragOffset.value.x, releaseY = dragOffset.value.y) {
+function commitSwipe(
+  action: SwipeAction,
+  releaseX = motionX.get(),
+  releaseY = motionY.get(),
+  releaseVx = 0,
+  releaseVy = 0,
+  useAnticipation = false
+) {
   if (swipeCommitted) return
   swipeCommitted = true
-  hapticConfirm()
-  emit('dragState', { progress: 0, intent: null })
-  const targetExit = computeExitOffset(action, releaseX, releaseY)
-  // Defer pointer-events-none and unmount until after WebKit finishes
-  // dispatching the current touchend/pointerup turn, preventing stuck
-  // touch-to-click state that forces a double tap on subsequent UI presses.
-  commitTimer = window.setTimeout(() => {
-    commitTimer = null
-    isExiting.value = true
-    exitOffset.value = targetExit
-    emit('swipe', action)
-  }, 0)
+  hapticSwipe(action)
+
+  const dispatchExit = (rx: number, ry: number, rot: number) => {
+    setDiscreteDragState(null, false)
+    sharedProgressMv.value.set(0)
+    const plan = computeExitPlan(action, rx, ry, releaseVx, releaseVy, rot)
+    // Subtract the inner MotionValue release offset so outer :exit animates to
+    // the exact intended target coordinate without double-applying the offset.
+    const delta = {
+      x: plan.x - rx,
+      y: plan.y - ry,
+      rotate: plan.rotate - rot,
+      duration: plan.duration,
+    }
+    // Defer pointer-events-none and unmount until after WebKit finishes
+    // dispatching the current touchend/pointerup turn, preventing stuck
+    // touch-to-click state that forces a double tap on subsequent UI presses.
+    commitTimer = window.setTimeout(() => {
+      commitTimer = null
+      isExiting.value = true
+      exitDelta.value = delta
+      emit('swipe', action)
+    }, 0)
+  }
+
+  if (useAnticipation) {
+    const nudgeX = action === 'like' ? 32 : action === 'dislike' ? -32 : 0
+    const nudgeY = action === 'watchlist' ? -32 : action === 'skip' ? 32 : 0
+    const nudgeRot = action === 'like' ? 5 : action === 'dislike' ? -5 : 0
+    stopActiveAnims()
+    const quick = { duration: 0.085, ease: 'easeOut' as const }
+    activeAnims = [
+      animate(motionX, nudgeX, quick),
+      animate(motionY, nudgeY, quick),
+      animate(motionRotate, nudgeRot, quick),
+      animate(stampOpacityMV, 1, quick),
+      animate(sharedProgressMv.value, 0.72, quick),
+    ]
+    setDiscreteDragState(action, true)
+    anticipationTimer = window.setTimeout(() => {
+      anticipationTimer = null
+      dispatchExit(motionX.get(), motionY.get(), motionRotate.get())
+    }, 90)
+    return
+  }
+
+  dispatchExit(releaseX, releaseY, motionRotate.get())
 }
 
 watch(
   () => props.programmaticAction,
   (action) => {
     if (!props.isTop || !action || swipeCommitted || isExiting.value) return
-    commitSwipe(action, 0, 0)
+    commitSwipe(action, 0, 0, 0, 0, true)
   }
 )
 
@@ -246,9 +519,11 @@ function onTouchStart(e: TouchEvent) {
   const touch = e.touches.item(0)
   if (!touch) return
   lastTouchTime = Date.now()
+  stopActiveAnims()
   cleanupPointerListeners()
   cleanupTouchListeners()
   activeTouchId = touch.identifier
+  updateGrabTorque(touch.clientY, e.currentTarget)
   startX = touch.clientX
   startY = touch.clientY
   lastMoveX = touch.clientX
@@ -272,8 +547,7 @@ function onWindowTouchMove(e: TouchEvent) {
   const dx = touch.clientX - startX
   const dy = touch.clientY - startY
   if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
-  dragOffset.value = { x: dx, y: dy }
-  emitDragState(dx, dy)
+  applyDragFrame(dx, dy)
 }
 
 function onWindowTouchCancel(e: TouchEvent) {
@@ -292,13 +566,14 @@ function onWindowTouchEnd(e: TouchEvent) {
   cleanupTouchListeners()
   isDragging.value = false
 
-  const { x, y } = dragOffset.value
+  const x = motionX.get()
+  const y = motionY.get()
   const stale = performance.now() - lastMoveTime > 90
   const action = resolveSwipeAction(x, y, stale ? 0 : vx, stale ? 0 : vy)
 
   if (action) {
     e.preventDefault()
-    commitSwipe(action, x, y)
+    commitSwipe(action, x, y, stale ? 0 : vx, stale ? 0 : vy, false)
     return
   }
 
@@ -317,8 +592,10 @@ function onPointerDown(e: PointerEvent) {
   if (Date.now() - lastTouchTime < 500) return
   if (!props.isTop || showDetails.value || isExiting.value || swipeCommitted) return
   if (e.pointerType === 'mouse' && e.button !== 0) return
+  stopActiveAnims()
   cleanupPointerListeners()
   activePointerId = e.pointerId
+  updateGrabTorque(e.clientY, e.currentTarget)
   startX = e.clientX
   startY = e.clientY
   lastMoveX = e.clientX
@@ -339,8 +616,7 @@ function onWindowPointerMove(e: PointerEvent) {
   const dx = e.clientX - startX
   const dy = e.clientY - startY
   if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
-  dragOffset.value = { x: dx, y: dy }
-  emitDragState(dx, dy)
+  applyDragFrame(dx, dy)
 }
 
 function onWindowPointerCancel(e: PointerEvent) {
@@ -355,17 +631,17 @@ function onWindowPointerUp(e: PointerEvent) {
   cleanupPointerListeners()
   isDragging.value = false
 
-  const { x, y } = dragOffset.value
+  const x = motionX.get()
+  const y = motionY.get()
   const stale = performance.now() - lastMoveTime > 90
   const action = resolveSwipeAction(x, y, stale ? 0 : vx, stale ? 0 : vy)
 
   if (action) {
-    commitSwipe(action, x, y)
+    commitSwipe(action, x, y, stale ? 0 : vx, stale ? 0 : vy, false)
     return
   }
 
   if (!moved) {
-    // Clean tap toggles details
     showDetails.value = true
   }
 
@@ -373,35 +649,6 @@ function onWindowPointerUp(e: PointerEvent) {
 }
 
 onUnmounted(cleanupAllListeners)
-
-const animateState = computed(() => {
-  if (props.isTop) {
-    return {
-      x: dragOffset.value.x,
-      y: dragOffset.value.y,
-      rotate: rotation.value,
-      scale: 1,
-      opacity: 1,
-    }
-  }
-  const p = Math.max(0, Math.min(1, props.topDragProgress ?? 0))
-  if (props.stackIndex === 1) {
-    return {
-      x: 0,
-      y: 10 * (1 - p),
-      rotate: -1.5 * (1 - p),
-      scale: 0.955 + 0.045 * p,
-      opacity: 0.75 + 0.25 * p,
-    }
-  }
-  return {
-    x: 0,
-    y: 20 - 10 * p,
-    rotate: 1.5 - 3 * p,
-    scale: 0.91 + 0.045 * p,
-    opacity: 0.5 + 0.25 * p,
-  }
-})
 </script>
 
 <template>
@@ -409,39 +656,49 @@ const animateState = computed(() => {
     class="absolute inset-0 select-none touch-none"
     :class="isExiting ? 'pointer-events-none' : ''"
     :style="{ zIndex: 20 - stackIndex }"
-    :initial="{ scale: 0.92, opacity: 0, y: 24 }"
-    :animate="animateState"
+    :initial="initialState"
+    :animate="{ x: 0, y: 0, rotate: 0, scale: 1, opacity: 1 }"
     :exit="{
-      x: exitOffset.x,
-      y: exitOffset.y,
+      x: exitDelta.x,
+      y: exitDelta.y,
+      rotate: exitDelta.rotate,
       opacity: 0,
       scale: 0.92,
-      transition: { duration: 0.22 },
+      transition: { duration: exitDelta.duration, ease: 'easeIn' },
     }"
-    :transition="
-      isDragging
-        ? { type: 'tween', duration: 0 }
-        : !isTop && (topDragProgress ?? 0) > 0
-          ? { type: 'tween', duration: 0.06 }
-          : { type: 'spring', stiffness: 320, damping: 28 }
-    "
+    :transition="{ type: 'spring', stiffness: 320, damping: 28 }"
     @touchstart="onTouchStart"
     @pointerdown="onPointerDown"
   >
-    <div
+    <motion.div
+      ref="cardElRef"
       class="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[28px] border border-white/15 bg-zinc-900 shadow-2xl shadow-black/70 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14)]"
-      :style="cardStyle"
+      :style="{
+        ...cardStyle,
+        x: motionX,
+        y: motionY,
+        rotate: motionRotate,
+        scale: motionScale,
+        opacity: motionOpacity,
+      }"
     >
       <!-- Directional edge glow overlay while dragging -->
-      <div
+      <motion.div
         v-if="isTop && activeIntent"
-        class="pointer-events-none absolute inset-0 z-20 rounded-[28px] transition-opacity duration-75"
+        class="pointer-events-none absolute inset-0 z-20 rounded-[28px]"
         :class="edgeGlowClass"
-        :style="{ opacity: stampOpacity }"
+        :style="{ opacity: stampOpacityMV }"
+      />
+
+      <!-- Subtle 3D specular sheen overlay -->
+      <motion.div
+        v-if="isTop"
+        class="pointer-events-none absolute inset-0 z-10 rounded-[28px]"
+        :style="{ opacity: sheenOpacity, background: sheenBackground }"
       />
 
       <!-- Optional TMDB poster background -->
-      <img
+      <motion.img
         v-if="imageSrc"
         ref="posterImgRef"
         :src="imageSrc"
@@ -450,6 +707,7 @@ const animateState = computed(() => {
         draggable="false"
         class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300"
         :class="posterLoaded ? 'opacity-100' : 'opacity-0'"
+        :style="isTop ? { transform: posterTransform } : undefined"
         @load="posterLoaded = true"
       />
       <div
@@ -471,34 +729,46 @@ const animateState = computed(() => {
       />
 
       <!-- 4-way Swipe Stamps -->
-      <div
+      <motion.div
         v-if="isTop && activeIntent === 'like'"
-        :style="{ opacity: stampOpacity }"
-        class="pointer-events-none absolute left-5 top-16 z-30 -rotate-12 rounded-xl border-4 border-emerald-400 bg-emerald-500/20 px-4 py-1 text-2xl font-black tracking-widest text-emerald-300 backdrop-blur-xs"
+        :style="{
+          opacity: stampOpacityMV,
+          transform: `rotate(-12deg) scale(${isArmed ? 1.08 : 0.94})`,
+        }"
+        class="pointer-events-none absolute left-5 top-16 z-30 rounded-xl border-4 border-emerald-400 bg-emerald-500/20 px-4 py-1 text-2xl font-black tracking-widest text-emerald-300 backdrop-blur-xs transition-transform duration-150 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
       >
         LIKE
-      </div>
-      <div
+      </motion.div>
+      <motion.div
         v-if="isTop && activeIntent === 'dislike'"
-        :style="{ opacity: stampOpacity }"
-        class="pointer-events-none absolute right-5 top-16 z-30 rotate-12 rounded-xl border-4 border-rose-400 bg-rose-500/20 px-4 py-1 text-2xl font-black tracking-widest text-rose-300 backdrop-blur-xs"
+        :style="{
+          opacity: stampOpacityMV,
+          transform: `rotate(12deg) scale(${isArmed ? 1.08 : 0.94})`,
+        }"
+        class="pointer-events-none absolute right-5 top-16 z-30 rounded-xl border-4 border-rose-400 bg-rose-500/20 px-4 py-1 text-2xl font-black tracking-widest text-rose-300 backdrop-blur-xs transition-transform duration-150 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
       >
         NOPE
-      </div>
-      <div
+      </motion.div>
+      <motion.div
         v-if="isTop && activeIntent === 'watchlist'"
-        :style="{ opacity: stampOpacity }"
-        class="pointer-events-none absolute bottom-32 left-1/2 z-30 -translate-x-1/2 rounded-xl border-4 border-sky-400 bg-sky-500/20 px-5 py-1 text-2xl font-black tracking-widest text-sky-300 backdrop-blur-xs"
+        :style="{
+          opacity: stampOpacityMV,
+          transform: `translateX(-50%) scale(${isArmed ? 1.08 : 0.94})`,
+        }"
+        class="pointer-events-none absolute bottom-32 left-1/2 z-30 rounded-xl border-4 border-sky-400 bg-sky-500/20 px-5 py-1 text-2xl font-black tracking-widest text-sky-300 backdrop-blur-xs transition-transform duration-150 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
       >
         WATCH
-      </div>
-      <div
+      </motion.div>
+      <motion.div
         v-if="isTop && activeIntent === 'skip'"
-        :style="{ opacity: stampOpacity }"
-        class="pointer-events-none absolute left-1/2 top-24 z-30 -translate-x-1/2 rounded-xl border-4 border-amber-400 bg-amber-500/20 px-5 py-1 text-2xl font-black tracking-widest text-amber-200 backdrop-blur-xs"
+        :style="{
+          opacity: stampOpacityMV,
+          transform: `translateX(-50%) scale(${isArmed ? 1.08 : 0.94})`,
+        }"
+        class="pointer-events-none absolute left-1/2 top-24 z-30 rounded-xl border-4 border-amber-400 bg-amber-500/20 px-5 py-1 text-2xl font-black tracking-widest text-amber-200 backdrop-blur-xs transition-transform duration-150 ease-[cubic-bezier(0.34,1.56,0.64,1)]"
       >
         UNSEEN
-      </div>
+      </motion.div>
 
       <!-- Top pills -->
       <div class="relative z-10 flex items-start justify-between gap-2 p-4">
@@ -605,6 +875,6 @@ const animateState = computed(() => {
           />
         </AnimatePresence>
       </Teleport>
-    </div>
+    </motion.div>
   </motion.div>
 </template>

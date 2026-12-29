@@ -72,13 +72,23 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
       class="surface-glass relative z-10 w-full max-w-xs overflow-hidden rounded-[32px] border border-emerald-400/35 bg-zinc-900/90 p-6 text-center shadow-2xl shadow-emerald-500/20"
       @click.stop
     >
-      <p class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-[11px] font-bold uppercase tracking-widest text-emerald-300">
+      <motion.p
+        :initial="{ opacity: 0, y: -8, scale: 0.92 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :transition="{ type: 'spring', stiffness: 420, damping: 24, delay: 0.02 }"
+        class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-[11px] font-bold uppercase tracking-widest text-emerald-300"
+      >
         <Sparkles class="h-3.5 w-3.5" />
         It's a Match!
-      </p>
+      </motion.p>
 
-      <!-- Poster centerpiece with subtle burst -->
-      <div class="relative mx-auto my-5 flex h-44 w-32 items-center justify-center">
+      <!-- Poster centerpiece with subtle burst & Marquee Gold sheen -->
+      <motion.div
+        :initial="{ scale: 0.86, opacity: 0, y: 12 }"
+        :animate="{ scale: 1, opacity: 1, y: 0 }"
+        :transition="{ type: 'spring', stiffness: 360, damping: 22, delay: 0.06 }"
+        class="relative mx-auto my-5 flex h-44 w-32 items-center justify-center"
+      >
         <motion.span
           v-for="s in sparks"
           :key="s.id"
@@ -112,6 +122,8 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
             <Tv v-if="match.media.media_type === 'tv'" class="h-9 w-9" />
             <Film v-else class="h-9 w-9" />
           </div>
+          <!-- Marquee Gold diagonal light sweep -->
+          <div class="marquee-sweep pointer-events-none absolute inset-0" />
           <span
             v-if="match.media.vote_average"
             class="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded-full bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-amber-300 backdrop-blur-xs"
@@ -125,24 +137,35 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
         >
           <Heart class="h-5 w-5 fill-zinc-950" />
         </div>
-      </div>
+      </motion.div>
 
-      <h3 class="text-xl font-bold leading-tight text-white">
-        {{ match.media.title }}
-      </h3>
-      <p class="mt-1 text-xs tabular-nums text-zinc-400">
-        {{ match.media.release_year }} ·
-        {{ match.media.media_type === 'tv' ? 'Series' : 'Movie' }}
-      </p>
-      <p class="mt-2.5 text-sm text-zinc-300">
-        You and
-        <strong class="text-white">{{
-          match.partnerNames.join(', ') || 'your group'
-        }}</strong>
-        both picked this in <strong>{{ match.profileName }}</strong>.
-      </p>
+      <motion.div
+        :initial="{ opacity: 0, y: 10 }"
+        :animate="{ opacity: 1, y: 0 }"
+        :transition="{ type: 'spring', stiffness: 360, damping: 26, delay: 0.12 }"
+      >
+        <h3 class="text-xl font-bold leading-tight text-white">
+          {{ match.media.title }}
+        </h3>
+        <p class="mt-1 text-xs tabular-nums text-zinc-400">
+          {{ match.media.release_year }} ·
+          {{ match.media.media_type === 'tv' ? 'Series' : 'Movie' }}
+        </p>
+        <p class="mt-2.5 text-sm text-zinc-300">
+          You and
+          <strong class="text-white">{{
+            match.partnerNames.join(', ') || 'your group'
+          }}</strong>
+          both picked this in <strong>{{ match.profileName }}</strong>.
+        </p>
+      </motion.div>
 
-      <div class="mt-5 flex flex-col gap-2">
+      <motion.div
+        :initial="{ opacity: 0, y: 10 }"
+        :animate="{ opacity: 1, y: 0 }"
+        :transition="{ type: 'spring', stiffness: 360, damping: 26, delay: 0.18 }"
+        class="mt-5 flex flex-col gap-2"
+      >
         <button
           type="button"
           class="w-full rounded-xl bg-gradient-to-r from-emerald-400 to-teal-400 py-3 text-sm font-bold text-zinc-950 shadow-lg shadow-emerald-500/20 transition hover:brightness-110 active:scale-[0.98]"
@@ -157,7 +180,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
         >
           Keep Swiping
         </button>
-      </div>
+      </motion.div>
     </motion.div>
   </motion.div>
 </template>

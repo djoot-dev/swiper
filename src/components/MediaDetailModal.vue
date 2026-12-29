@@ -40,27 +40,47 @@ const showTrailer = ref(false)
 const sheetDragY = ref(0)
 const sheetDragging = ref(false)
 let sheetStartY = 0
+let sheetLastY = 0
+let sheetLastTime = 0
+let sheetVy = 0
+
+const backdropOpacity = computed(() =>
+  Math.max(0.25, 1 - Math.max(0, sheetDragY.value) / 360)
+)
 
 function onSheetTouchStart(e: TouchEvent) {
   const t = e.touches.item(0)
   if (!t) return
   sheetStartY = t.clientY
+  sheetLastY = t.clientY
+  sheetLastTime = performance.now()
+  sheetVy = 0
   sheetDragging.value = true
 }
 function onSheetTouchMove(e: TouchEvent) {
   if (!sheetDragging.value) return
   const t = e.touches.item(0)
   if (!t) return
+  const now = performance.now()
+  const dt = now - sheetLastTime
+  if (dt > 8) {
+    sheetVy = ((t.clientY - sheetLastY) / dt) * 1000
+    sheetLastY = t.clientY
+    sheetLastTime = now
+  }
   const dy = t.clientY - sheetStartY
-  sheetDragY.value = dy > 0 ? dy : 0
+  sheetDragY.value = dy >= 0 ? dy : Math.max(-28, dy * 0.18)
 }
 function onSheetTouchEnd() {
   if (!sheetDragging.value) return
   sheetDragging.value = false
-  if (sheetDragY.value > 85) {
+  const stale = performance.now() - sheetLastTime > 90
+  const releaseVy = stale ? 0 : sheetVy
+  if (sheetDragY.value > 85 || (releaseVy > 550 && sheetDragY.value > 24)) {
     emit('close')
   }
   sheetDragY.value = 0
+  sheetVy = 0
 }
 
 function onKeyDown(e: KeyboardEvent) {
@@ -151,9 +171,9 @@ function choose(action: SwipeAction) {
 <template>
   <motion.div
     :initial="{ opacity: 0 }"
-    :animate="{ opacity: 1 }"
+    :animate="{ opacity: backdropOpacity }"
     :exit="{ opacity: 0 }"
-    :transition="{ duration: 0.18 }"
+    :transition="sheetDragging ? { type: 'tween', duration: 0 } : { duration: 0.18 }"
     class="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-sm sm:items-center sm:p-4"
     @click="emit('close')"
   >
@@ -248,7 +268,12 @@ function choose(action: SwipeAction) {
       </div>
 
       <!-- Scrollable body -->
-      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 no-scrollbar">
+      <motion.div
+        :initial="{ opacity: 0, y: 10 }"
+        :animate="{ opacity: 1, y: 0 }"
+        :transition="{ delay: 0.06, duration: 0.22, ease: 'easeOut' }"
+        class="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 no-scrollbar"
+      >
         <div class="flex flex-wrap items-center gap-2 text-xs tabular-nums text-zinc-400">
           <span class="uppercase">{{
             item.media_type === 'tv' ? 'Series' : 'Movie'
@@ -428,7 +453,7 @@ function choose(action: SwipeAction) {
             </span>
           </div>
         </div>
-      </div>
+      </motion.div>
 
       <!-- Actions footer -->
       <div class="shrink-0 border-t border-white/10 bg-zinc-900/95 p-4 pb-safe">

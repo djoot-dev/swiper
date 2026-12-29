@@ -4,6 +4,7 @@ import type { Session, RealtimeChannel } from '@supabase/supabase-js'
 import { AnimatePresence, motion } from 'motion-v'
 import { RefreshCw, X } from 'lucide-vue-next'
 import { supabase } from './lib/supabase'
+import { hapticSuccess, hapticUndo } from './lib/haptics'
 import { clearAllCachedSwipes, writeCachedUserSwipes } from './lib/swipeCache'
 import {
   getSwipeTimeMs,
@@ -92,7 +93,8 @@ let bootstrappedUserId: string | null = null
 
 const allSwipes = ref<SwipeRecord[]>([])
 const memberWeights = ref<TasteWeights[]>([])
-const undoStack = ref<Array<{ item: MediaItem; previousSwipe?: SwipeRecord }>>([])
+const undoStack = ref<Array<{ item: MediaItem; action: SwipeAction; previousSwipe?: SwipeRecord }>>([])
+const lastUndone = ref<{ key: string; action: SwipeAction } | null>(null)
 const matchAlert = ref<MatchAlert | null>(null)
 const showVibePicker = ref(false)
 const showSearch = ref(false)
@@ -518,6 +520,7 @@ async function activateProfile(id: string) {
 
   loadingProfileData.value = true
   undoStack.value = []
+  lastUndone.value = null
   members.value = []
   allSwipes.value = []
   memberWeights.value = []
@@ -576,6 +579,7 @@ async function handleSwipe(
 
   const snapshot = buildSnapshot(item)
   const prevSwipes = allSwipes.value
+  const prevCount = mySwipes.value.length
   const prevWeights = memberWeights.value.map((w) => ({ ...w }))
   const previousSwipe = allSwipes.value.find(
     (s) =>
@@ -608,7 +612,17 @@ async function handleSwipe(
     ),
   ]
   if (recordUndo) {
-    undoStack.value.push({ item: snapshot, previousSwipe })
+    undoStack.value.push({ item: snapshot, action, previousSwipe })
+  }
+
+  if (prevCount === 19 && mySwipes.value.length === 20) {
+    hapticSuccess()
+    showToast('For You unlocked! Personalized picks are ready.', 'ok', {
+      label: 'Explore',
+      handler: () => {
+        activeTab.value = 'picks'
+      },
+    })
   }
 
   // Check if this triggers a match in a shared space
@@ -740,8 +754,10 @@ async function handleUndo() {
   const uid = currentUserId.value
   if (!last || !targetId || !uid) return
 
+  hapticUndo()
   const prevSwipes = allSwipes.value
   const prevWeights = memberWeights.value.map((w) => ({ ...w }))
+  lastUndone.value = { key: mediaKey(last.item), action: last.action }
   decks.pinUndoneCard(mediaKey(last.item))
 
   if (last.previousSwipe) {
@@ -1027,6 +1043,7 @@ async function handleSignOut() {
   members.value = []
   resetFilters()
   undoStack.value = []
+  lastUndone.value = null
   decks.resetForSignOut()
   activeTab.value = 'discover'
 }
@@ -1157,8 +1174,10 @@ onUnmounted(() => {
         :media-filter="mediaFilter"
         :shortcuts-disabled="anyModalOpen"
         :swipe-count="mySwipes.length"
+        :undo-entry="lastUndone"
         @swipe="handleSwipe"
         @undo="handleUndo"
+        @undo-consumed="lastUndone = null"
         @reset-skips="handleResetSkips"
         @load-more="decks.ensureDeckDepth(12, 4)"
       />

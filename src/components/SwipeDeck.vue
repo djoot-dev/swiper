@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { AnimatePresence } from 'motion-v'
+import { AnimatePresence, motion, useMotionValue, useTransform } from 'motion-v'
 import {
   X,
   Heart,
@@ -25,16 +25,19 @@ const props = withDefaults(
     mediaFilter: MediaFilter
     shortcutsDisabled?: boolean
     swipeCount?: number
+    undoEntry?: { key: string; action: SwipeAction } | null
   }>(),
   {
     shortcutsDisabled: false,
     swipeCount: 99,
+    undoEntry: null,
   }
 )
 
 const emit = defineEmits<{
   (e: 'swipe', item: ScoredMediaItem, action: SwipeAction): void
   (e: 'undo'): void
+  (e: 'undoConsumed'): void
   (e: 'resetSkips'): void
   (e: 'loadMore'): void
 }>()
@@ -45,13 +48,98 @@ const topCardKey = computed(() =>
   topCard.value ? `${topCard.value.media_type}:${topCard.value.tmdb_id}` : ''
 )
 
-const dragState = ref<{ progress: number; intent: SwipeAction | null }>({
-  progress: 0,
+const topDragProgressMV = useMotionValue(0)
+const magnetScaleMV = useTransform(topDragProgressMV, [0, 1], [1, 1.16])
+const dragState = ref<{ intent: SwipeAction | null; armed: boolean }>({
   intent: null,
+  armed: false,
 })
 const pendingAction = ref<{ key: string; action: SwipeAction } | null>(null)
 const cardDetailsOpen = ref(false)
 const preloadedUrls = new Set<string>()
+
+// Commit feedback: expanding button ripple + icon micro-bounce + non-blocking sparks & edge wash
+let feedbackSeq = 0
+const lastCommitted = ref<{ action: SwipeAction; seq: number } | null>(null)
+const edgeWash = ref<{ action: SwipeAction; seq: number } | null>(null)
+const commitSparks = ref<Array<{ id: string; x: number; y: number; dx: number; dy: number; color: string; size: number }>>([])
+let commitRippleTimer: number | null = null
+let edgeWashTimer: number | null = null
+let sparksTimer: number | null = null
+
+function triggerCommitJuice(action: SwipeAction) {
+  const seq = ++feedbackSeq
+  lastCommitted.value = { action, seq }
+  if (commitRippleTimer !== null) window.clearTimeout(commitRippleTimer)
+  commitRippleTimer = window.setTimeout(() => {
+    commitRippleTimer = null
+    if (lastCommitted.value?.seq === seq) lastCommitted.value = null
+  }, 460)
+
+  edgeWash.value = { action, seq }
+  if (edgeWashTimer !== null) window.clearTimeout(edgeWashTimer)
+  edgeWashTimer = window.setTimeout(() => {
+    edgeWashTimer = null
+    if (edgeWash.value?.seq === seq) edgeWash.value = null
+  }, 260)
+
+  if (action === 'like' || action === 'watchlist') {
+    const isLike = action === 'like'
+    const baseColor = isLike ? '#6ee7b7' : '#7dd3fc'
+    const altColor = '#fcd34d'
+    const originX = isLike ? 78 : 50
+    const originY = isLike ? 46 : 18
+    commitSparks.value = Array.from({ length: 6 }, (_, i) => {
+      const spread = isLike
+        ? (-0.7 + (i / 5) * 1.4)
+        : (-Math.PI / 2 - 0.8 + (i / 5) * 1.6)
+      const dist = i % 2 === 0 ? 54 : 38
+      return {
+        id: `${seq}-${i}`,
+        x: originX,
+        y: originY,
+        dx: Math.round(Math.cos(spread) * dist),
+        dy: Math.round(Math.sin(spread) * dist),
+        color: i % 3 === 0 ? altColor : baseColor,
+        size: i % 2 === 0 ? 6 : 4,
+      }
+    })
+    if (sparksTimer !== null) window.clearTimeout(sparksTimer)
+    sparksTimer = window.setTimeout(() => {
+      sparksTimer = null
+      commitSparks.value = []
+    }, 520)
+  }
+}
+
+function buttonIconAnimate(action: SwipeAction) {
+  if (lastCommitted.value?.action !== action) return { scale: 1, x: 0, y: 0 }
+  if (action === 'like') return { scale: [1, 1.38, 0.94, 1], x: 0, y: 0 }
+  if (action === 'watchlist') return { scale: [1, 1.2, 1], x: 0, y: [0, -5, 1, 0] }
+  if (action === 'dislike') return { scale: [1, 1.12, 1], x: [0, -4, 4, -2, 0], y: 0 }
+  return { scale: [1, 0.88, 1.05, 1], x: 0, y: [0, 4, 0] }
+}
+
+const edgeWashClass = computed(() => {
+  const action = edgeWash.value?.action
+  if (action === 'like') {
+    return 'inset-y-0 right-0 w-24 bg-gradient-to-l from-emerald-400/28 to-transparent'
+  }
+  if (action === 'dislike') {
+    return 'inset-y-0 left-0 w-24 bg-gradient-to-r from-rose-400/28 to-transparent'
+  }
+  if (action === 'watchlist') {
+    return 'inset-x-0 top-0 h-24 bg-gradient-to-b from-sky-400/28 to-transparent'
+  }
+  return 'inset-x-0 bottom-0 h-24 bg-gradient-to-t from-amber-400/25 to-transparent'
+})
+
+function rippleColorClass(action: SwipeAction): string {
+  if (action === 'like') return 'border-emerald-400'
+  if (action === 'dislike') return 'border-rose-400'
+  if (action === 'watchlist') return 'border-sky-400'
+  return 'border-amber-300'
+}
 
 const showGestureLabels = computed(
   () => props.initialized && !props.loading && (props.swipeCount ?? 99) < 8
@@ -78,7 +166,8 @@ watch(
 )
 
 watch(topCardKey, () => {
-  dragState.value = { progress: 0, intent: null }
+  topDragProgressMV.set(0)
+  dragState.value = { intent: null, armed: false }
   pendingAction.value = null
   cardDetailsOpen.value = false
 })
@@ -107,11 +196,13 @@ function handleCardSwipe(item: ScoredMediaItem, action: SwipeAction) {
   if (pendingAction.value?.key === key) {
     pendingAction.value = null
   }
-  dragState.value = { progress: 0, intent: null }
+  topDragProgressMV.set(0)
+  dragState.value = { intent: null, armed: false }
+  triggerCommitJuice(action)
   emit('swipe', item, action)
 }
 
-function handleDragState(state: { progress: number; intent: SwipeAction | null }) {
+function handleDragState(state: { intent: SwipeAction | null; armed: boolean }) {
   dragState.value = state
 }
 
@@ -147,7 +238,12 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeyDown))
-onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeyDown)
+  if (commitRippleTimer !== null) window.clearTimeout(commitRippleTimer)
+  if (edgeWashTimer !== null) window.clearTimeout(edgeWashTimer)
+  if (sparksTimer !== null) window.clearTimeout(sparksTimer)
+})
 </script>
 
 <template>
@@ -157,24 +253,71 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
       v-if="!showSkeleton && topCard"
       class="pointer-events-none absolute inset-0 overflow-hidden"
     >
-      <img
-        v-if="ambientPoster"
-        :key="ambientPoster"
-        :src="ambientPoster"
-        alt=""
-        aria-hidden="true"
-        referrerpolicy="no-referrer"
-        class="h-full w-full scale-125 object-cover opacity-25 blur-3xl transition-opacity duration-700"
-      />
-      <div
-        v-else
-        class="h-full w-full opacity-25 blur-3xl transition-colors duration-700"
-        :style="{
-          background: `radial-gradient(circle at 50% 35%, ${ambientAccent}, transparent 70%)`,
-        }"
-      />
+      <AnimatePresence>
+        <motion.img
+          v-if="ambientPoster"
+          :key="ambientPoster"
+          :src="ambientPoster"
+          alt=""
+          aria-hidden="true"
+          referrerpolicy="no-referrer"
+          :initial="{ opacity: 0 }"
+          :animate="{ opacity: 0.25 }"
+          :exit="{ opacity: 0 }"
+          :transition="{ duration: 0.65, ease: 'easeOut' }"
+          class="absolute inset-0 h-full w-full scale-125 object-cover blur-3xl"
+        />
+        <motion.div
+          v-else
+          :key="`accent-${ambientAccent}`"
+          :initial="{ opacity: 0 }"
+          :animate="{ opacity: 0.25 }"
+          :exit="{ opacity: 0 }"
+          :transition="{ duration: 0.65, ease: 'easeOut' }"
+          class="absolute inset-0 h-full w-full blur-3xl"
+          :style="{
+            background: `radial-gradient(circle at 50% 35%, ${ambientAccent}, transparent 70%)`,
+          }"
+        />
+      </AnimatePresence>
       <div
         class="absolute inset-0 bg-gradient-to-b from-zinc-950/65 via-zinc-950/45 to-zinc-950"
+      />
+    </div>
+
+    <!-- Non-blocking directional edge-wash flash on commit -->
+    <AnimatePresence>
+      <motion.div
+        v-if="edgeWash"
+        :key="edgeWash.seq"
+        :initial="{ opacity: 0 }"
+        :animate="{ opacity: [0, 1, 0] }"
+        :exit="{ opacity: 0 }"
+        :transition="{ duration: 0.24, ease: 'easeOut' }"
+        class="pointer-events-none fixed z-40"
+        :class="edgeWashClass"
+      />
+    </AnimatePresence>
+
+    <!-- Non-blocking commit spark burst for Like / Watchlist -->
+    <div
+      v-if="commitSparks.length > 0"
+      class="pointer-events-none absolute inset-0 z-30 overflow-hidden"
+    >
+      <motion.span
+        v-for="s in commitSparks"
+        :key="s.id"
+        :initial="{ x: 0, y: 0, scale: 0.4, opacity: 1 }"
+        :animate="{ x: s.dx, y: s.dy, scale: 1, opacity: 0 }"
+        :transition="{ duration: 0.46, ease: 'easeOut' }"
+        class="absolute rounded-full"
+        :style="{
+          left: `${s.x}%`,
+          top: `${s.y}%`,
+          width: `${s.size}px`,
+          height: `${s.size}px`,
+          backgroundColor: s.color,
+        }"
       />
     </div>
 
@@ -260,7 +403,12 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
             :item="item"
             :is-top="idx === visibleCards.length - 1"
             :stack-index="visibleCards.length - 1 - idx"
-            :top-drag-progress="dragState.progress"
+            :top-drag-progress-mv="topDragProgressMV"
+            :undo-action="
+              undoEntry && undoEntry.key === `${item.media_type}:${item.tmdb_id}`
+                ? undoEntry.action
+                : null
+            "
             :programmatic-action="
               pendingAction &&
               pendingAction.key === `${item.media_type}:${item.tmdb_id}`
@@ -269,6 +417,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
             "
             @swipe="(action) => handleCardSwipe(item, action)"
             @drag-state="handleDragState"
+            @undo-consumed="emit('undoConsumed')"
             @details-change="(open) => { cardDetailsOpen = open }"
           />
         </AnimatePresence>
@@ -340,84 +489,160 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
         </div>
 
         <div class="flex flex-col items-center gap-1">
-          <button
+          <motion.button
             type="button"
             :disabled="showSkeleton || !topCard"
-            class="flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            class="relative flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition-colors duration-150 active:scale-90 disabled:opacity-30"
+            :style="{ scale: dragState.intent === 'dislike' ? magnetScaleMV : 1 }"
             :class="
               dragState.intent === 'dislike'
-                ? 'scale-110 border-rose-400 bg-rose-500/30 text-rose-200 ring-2 ring-rose-400/50 shadow-[0_0_24px_rgba(251,113,133,0.4)]'
+                ? dragState.armed
+                  ? 'border-rose-300 bg-rose-500/40 text-rose-100 ring-[3px] ring-rose-400/75 shadow-[0_0_32px_rgba(251,113,133,0.55)]'
+                  : 'border-rose-400 bg-rose-500/30 text-rose-200 ring-2 ring-rose-400/50 shadow-[0_0_24px_rgba(251,113,133,0.4)]'
                 : 'border-rose-500/30 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20'
             "
             aria-label="Dislike"
             title="Seen & Disliked (←)"
             @click="triggerAction('dislike')"
           >
-            <X class="h-6 w-6" />
-          </button>
+            <motion.span
+              v-if="lastCommitted?.action === 'dislike'"
+              :key="lastCommitted.seq"
+              :initial="{ scale: 1, opacity: 0.65 }"
+              :animate="{ scale: 1.85, opacity: 0 }"
+              :transition="{ duration: 0.38, ease: 'easeOut' }"
+              class="pointer-events-none absolute inset-0 rounded-full border-2"
+              :class="rippleColorClass('dislike')"
+            />
+            <motion.span
+              :key="`dislike-icon-${lastCommitted?.action === 'dislike' ? lastCommitted.seq : 'idle'}`"
+              :animate="buttonIconAnimate('dislike')"
+              :transition="{ duration: 0.28, ease: 'easeOut' }"
+              class="inline-flex"
+            >
+              <X class="h-6 w-6" />
+            </motion.span>
+          </motion.button>
           <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-rose-400/90">
             Nope
           </span>
         </div>
 
         <div class="flex flex-col items-center gap-1">
-          <button
+          <motion.button
             type="button"
             :disabled="showSkeleton || !topCard"
-            class="mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            class="relative mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition-colors duration-150 active:scale-90 disabled:opacity-30"
+            :style="{ scale: dragState.intent === 'skip' ? magnetScaleMV : 1 }"
             :class="
               dragState.intent === 'skip'
-                ? 'scale-110 border-amber-300 bg-amber-500/30 text-amber-100 ring-2 ring-amber-400/50 shadow-[0_0_22px_rgba(251,191,36,0.38)]'
+                ? dragState.armed
+                  ? 'border-amber-200 bg-amber-500/40 text-amber-50 ring-[3px] ring-amber-400/75 shadow-[0_0_28px_rgba(251,191,36,0.5)]'
+                  : 'border-amber-300 bg-amber-500/30 text-amber-100 ring-2 ring-amber-400/50 shadow-[0_0_22px_rgba(251,191,36,0.38)]'
                 : 'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
             "
             aria-label="Haven't seen (snooze 30 days)"
             title="Haven't Seen · Snooze 30 days (↓)"
             @click="triggerAction('skip')"
           >
-            <EyeOff class="h-5 w-5" />
-          </button>
+            <motion.span
+              v-if="lastCommitted?.action === 'skip'"
+              :key="lastCommitted.seq"
+              :initial="{ scale: 1, opacity: 0.65 }"
+              :animate="{ scale: 1.85, opacity: 0 }"
+              :transition="{ duration: 0.38, ease: 'easeOut' }"
+              class="pointer-events-none absolute inset-0 rounded-full border-2"
+              :class="rippleColorClass('skip')"
+            />
+            <motion.span
+              :key="`skip-icon-${lastCommitted?.action === 'skip' ? lastCommitted.seq : 'idle'}`"
+              :animate="buttonIconAnimate('skip')"
+              :transition="{ duration: 0.28, ease: 'easeOut' }"
+              class="inline-flex"
+            >
+              <EyeOff class="h-5 w-5" />
+            </motion.span>
+          </motion.button>
           <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-amber-300/90">
             Unseen
           </span>
         </div>
 
         <div class="flex flex-col items-center gap-1">
-          <button
+          <motion.button
             type="button"
             :disabled="showSkeleton || !topCard"
-            class="mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            class="relative mt-1 flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition-colors duration-150 active:scale-90 disabled:opacity-30"
+            :style="{ scale: dragState.intent === 'watchlist' ? magnetScaleMV : 1 }"
             :class="
               dragState.intent === 'watchlist'
-                ? 'scale-110 border-sky-300 bg-sky-500/30 text-sky-100 ring-2 ring-sky-400/50 shadow-[0_0_22px_rgba(56,189,248,0.38)]'
+                ? dragState.armed
+                  ? 'border-sky-200 bg-sky-500/40 text-sky-50 ring-[3px] ring-sky-400/75 shadow-[0_0_28px_rgba(56,189,248,0.5)]'
+                  : 'border-sky-300 bg-sky-500/30 text-sky-100 ring-2 ring-sky-400/50 shadow-[0_0_22px_rgba(56,189,248,0.38)]'
                 : 'border-sky-500/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
             "
             aria-label="Want to watch"
             title="Want to Watch (↑)"
             @click="triggerAction('watchlist')"
           >
-            <Bookmark class="h-5 w-5" />
-          </button>
+            <motion.span
+              v-if="lastCommitted?.action === 'watchlist'"
+              :key="lastCommitted.seq"
+              :initial="{ scale: 1, opacity: 0.65 }"
+              :animate="{ scale: 1.85, opacity: 0 }"
+              :transition="{ duration: 0.38, ease: 'easeOut' }"
+              class="pointer-events-none absolute inset-0 rounded-full border-2"
+              :class="rippleColorClass('watchlist')"
+            />
+            <motion.span
+              :key="`watchlist-icon-${lastCommitted?.action === 'watchlist' ? lastCommitted.seq : 'idle'}`"
+              :animate="buttonIconAnimate('watchlist')"
+              :transition="{ duration: 0.32, ease: 'easeOut' }"
+              class="inline-flex"
+            >
+              <Bookmark class="h-5 w-5" />
+            </motion.span>
+          </motion.button>
           <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-sky-300/90">
             Watch
           </span>
         </div>
 
         <div class="flex flex-col items-center gap-1">
-          <button
+          <motion.button
             type="button"
             :disabled="showSkeleton || !topCard"
-            class="flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition duration-150 active:scale-90 disabled:opacity-30"
+            class="relative flex h-14 w-14 items-center justify-center rounded-full border shadow-lg transition-colors duration-150 active:scale-90 disabled:opacity-30"
+            :style="{ scale: dragState.intent === 'like' ? magnetScaleMV : 1 }"
             :class="
               dragState.intent === 'like'
-                ? 'scale-110 border-emerald-300 bg-emerald-500/30 text-emerald-100 ring-2 ring-emerald-400/50 shadow-[0_0_24px_rgba(52,211,153,0.4)]'
+                ? dragState.armed
+                  ? 'border-emerald-200 bg-emerald-500/40 text-emerald-50 ring-[3px] ring-emerald-400/75 shadow-[0_0_32px_rgba(52,211,153,0.55)]'
+                  : 'border-emerald-300 bg-emerald-500/30 text-emerald-100 ring-2 ring-emerald-400/50 shadow-[0_0_24px_rgba(52,211,153,0.4)]'
                 : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20'
             "
             aria-label="Like"
             title="Seen & Liked (→)"
             @click="triggerAction('like')"
           >
-            <Heart class="h-6 w-6" />
-          </button>
+            <motion.span
+              v-if="lastCommitted?.action === 'like'"
+              :key="lastCommitted.seq"
+              :initial="{ scale: 1, opacity: 0.65 }"
+              :animate="{ scale: 1.85, opacity: 0 }"
+              :transition="{ duration: 0.38, ease: 'easeOut' }"
+              class="pointer-events-none absolute inset-0 rounded-full border-2"
+              :class="rippleColorClass('like')"
+            />
+            <motion.span
+              :key="`like-icon-${lastCommitted?.action === 'like' ? lastCommitted.seq : 'idle'}`"
+              :animate="buttonIconAnimate('like')"
+              :transition="{ duration: 0.32, ease: 'easeOut' }"
+              class="inline-flex"
+            >
+              <Heart class="h-6 w-6" />
+            </motion.span>
+          </motion.button>
           <span v-if="showGestureLabels" class="text-[9px] font-semibold uppercase tracking-wide text-emerald-400/90">
             Like
           </span>
