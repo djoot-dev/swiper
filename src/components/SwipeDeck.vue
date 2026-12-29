@@ -53,7 +53,9 @@ const pendingAction = ref<{ key: string; action: SwipeAction } | null>(null)
 const cardDetailsOpen = ref(false)
 const preloadedUrls = new Set<string>()
 
-const showGestureLabels = computed(() => (props.swipeCount ?? 99) < 8)
+const showGestureLabels = computed(
+  () => props.initialized && !props.loading && (props.swipeCount ?? 99) < 8
+)
 const ambientPoster = computed(() =>
   topCard.value ? posterUrl(topCard.value.poster_path) : null
 )
