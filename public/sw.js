@@ -1,4 +1,5 @@
-const CACHE_STATIC = 'swiper-static-v1'
+const BUILD_VERSION = '__SWIPER_BUILD_VERSION__'
+const CACHE_STATIC = `swiper-static-${BUILD_VERSION}`
 const CACHE_POSTERS = 'swiper-posters-v1'
 const MAX_POSTERS = 160
 
@@ -8,7 +9,12 @@ self.addEventListener('install', (event) => {
       cache.addAll(['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'])
     )
   )
-  self.skipWaiting()
+})
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting()
+  }
 })
 
 self.addEventListener('activate', (event) => {
@@ -60,6 +66,9 @@ self.addEventListener('fetch', (event) => {
 
   // Only handle same-origin requests beyond this point
   if (url.origin !== self.location.origin) return
+
+  // Never serve the service worker script from cache
+  if (url.pathname === '/sw.js') return
 
   // Network-first for HTML navigations
   if (request.mode === 'navigate') {

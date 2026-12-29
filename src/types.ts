@@ -130,7 +130,7 @@ export interface MatchAlert {
   partnerNames: string[]
 }
 
-export type MovieNightMode = 'runoff' | 'discovery'
+export type MovieNightMode = 'runoff' | 'discovery' | 'spin'
 export type MovieNightStatus = 'lobby' | 'active' | 'finished' | 'cancelled'
 export type MovieNightVoteValue = 'yes' | 'no' | 'maybe'
 export type MovieNightPool = 'watch_together' | 'all'
@@ -153,6 +153,19 @@ export interface MovieNightTieBreak {
   ends_at?: string
 }
 
+export interface MovieNightSpin {
+  id: string
+  reel_keys: string[]
+  winner_index: number
+  winner_key: string
+  pool_size: number
+  overshoot_x: number
+  duration_ms: number
+  triggered_by?: string
+  started_at?: string
+  ends_at?: string
+}
+
 export interface MovieNightSession {
   id: string
   profile_id: string
@@ -163,6 +176,7 @@ export interface MovieNightSession {
   deck: MediaItem[]
   winner: MediaItem | null
   tiebreak?: MovieNightTieBreak | null
+  spin?: MovieNightSpin | null
   created_at: string
   updated_at: string
 }

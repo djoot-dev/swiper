@@ -18,6 +18,14 @@ import {
 } from 'lucide-vue-next'
 import type { Profile, ProfileMember, SwipeRecord, TasteWeights } from '../types'
 import { getTasteSummary } from '../lib/recommender'
+import {
+  APP_BUILD_TIME,
+  APP_FULL_VERSION_TEXT,
+  APP_SEMVER,
+  APP_VERSION_LABEL,
+  formatBuildTime,
+} from '../lib/version'
+import { applyAppUpdate, applyingUpdate, hasPendingUpdate } from '../lib/pwa'
 
 const props = defineProps<{
   profiles: Profile[]
@@ -88,6 +96,22 @@ const confirmAction = ref<'leave' | 'delete' | null>(null)
 const actionBusy = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 const copiedCode = ref<string | null>(null)
+const versionCopied = ref(false)
+const buildTooltip = computed(
+  () => `Built ${formatBuildTime(APP_BUILD_TIME)} · v${APP_SEMVER} (tap to copy)`
+)
+
+async function copyVersion() {
+  try {
+    await navigator.clipboard.writeText(APP_FULL_VERSION_TEXT)
+    versionCopied.value = true
+    setTimeout(() => {
+      versionCopied.value = false
+    }, 1800)
+  } catch {
+    // ignore clipboard failures in restricted contexts
+  }
+}
 
 const tasteSummary = computed(() => getTasteSummary(props.allSwipes))
 const topGenres = computed(() => tasteSummary.value.genres)
@@ -783,5 +807,32 @@ async function copyCode(code: string) {
         </p>
       </form>
     </section>
+
+    <!-- Version & Build Footer -->
+    <div class="flex flex-col items-center gap-2 pt-1 pb-2 text-center">
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[11px] text-zinc-500 transition hover:bg-white/5 hover:text-zinc-300"
+        :title="buildTooltip"
+        aria-label="Copy app version"
+        @click="copyVersion"
+      >
+        <Check v-if="versionCopied" class="h-3 w-3 text-emerald-400" />
+        <span :class="versionCopied ? 'text-emerald-300' : ''">
+          {{ versionCopied ? 'Copied' : `Swiper ${APP_VERSION_LABEL}` }}
+        </span>
+      </button>
+
+      <button
+        v-if="hasPendingUpdate"
+        type="button"
+        :disabled="applyingUpdate"
+        class="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/15 px-3 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-60"
+        @click="applyAppUpdate"
+      >
+        <RefreshCw class="h-3 w-3" :class="applyingUpdate ? 'animate-spin' : ''" />
+        {{ applyingUpdate ? 'Updating…' : 'Update ready' }}
+      </button>
+    </div>
   </div>
 </template>

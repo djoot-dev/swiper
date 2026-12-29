@@ -14,9 +14,16 @@ import {
   SlidersHorizontal,
   Search,
   KeyRound,
+  RefreshCw,
   X,
 } from 'lucide-vue-next'
 import { supabase } from './lib/supabase'
+import {
+  applyAppUpdate,
+  applyingUpdate,
+  dismissUpdateBanner,
+  updateBannerVisible,
+} from './lib/pwa'
 import { fetchMediaCatalog, fetchForYouCatalog, enrichMediaBatch } from './lib/tmdb'
 import {
   applySwipeToWeights,
@@ -1950,5 +1957,50 @@ onUnmounted(() => {
       @close="matchAlert = null"
       @view-matches="matchAlert = null; activeTab = 'library'"
     />
+  </div>
+
+  <!-- App Update Banner -->
+  <div
+    v-if="updateBannerVisible"
+    class="fixed inset-x-4 z-50 mx-auto max-w-sm"
+    :class="
+      session
+        ? 'bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))]'
+        : 'bottom-6'
+    "
+    role="status"
+    aria-live="polite"
+  >
+    <div
+      class="flex items-center justify-between gap-2.5 rounded-2xl border border-amber-400/35 bg-zinc-900/95 px-3.5 py-2.5 shadow-2xl backdrop-blur-xl"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <RefreshCw
+          class="h-4 w-4 shrink-0 text-amber-300"
+          :class="applyingUpdate ? 'animate-spin' : ''"
+        />
+        <span class="truncate text-xs font-medium text-zinc-100">
+          New version available
+        </span>
+      </div>
+      <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          :disabled="applyingUpdate"
+          class="rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-60"
+          @click="applyAppUpdate"
+        >
+          {{ applyingUpdate ? 'Updating…' : 'Update' }}
+        </button>
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/10 hover:text-white"
+          aria-label="Dismiss update notice"
+          @click="dismissUpdateBanner"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
   </div>
 </template>

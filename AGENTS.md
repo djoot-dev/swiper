@@ -79,7 +79,9 @@ Always run `bun test && bun run typecheck && bun run build` before committing ch
 - `src/components/ProfilesView.vue` — Blended taste summary, profile switcher, shareable invite links, create/join/rename/regenerate/remove/leave/delete spaces
 - `src/components/VibePickerModal.vue` — Genre boosts + era, runtime, language, and streaming provider filters
 - `src/components/OnboardingModal.vue` — First-run setup (display name + starter vibes)
-- `public/sw.js` — PWA service worker (caches app shell & TMDB posters; bypasses Supabase)
+- `public/sw.js` — PWA service worker (caches app shell & TMDB posters; bypasses Supabase; `vite.config.ts` injects the CalVer+SHA `__SWIPER_BUILD_VERSION__` into `dist/sw.js` on build)
+- `src/lib/version.ts` — Build-time CalVer + short git SHA metadata helpers (`APP_VERSION_LABEL`, `APP_FULL_VERSION_TEXT`, `formatBuildTime`)
+- `src/lib/pwa.ts` — Service worker registration, visibility-change update checks, and reactive "New version available" reload prompt state
 - `supabase/migrations/` — Version-controlled Postgres schema, RLS policies, indexes, and RPCs
 - `supabase/functions/tmdb-proxy/index.ts` — TMDB proxy, metadata enricher, search/details, and Gemini embedding pipeline
 

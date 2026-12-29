@@ -1,6 +1,8 @@
 import type {
   MediaItem,
   MovieNightFilters,
+  MovieNightSession,
+  MovieNightSpin,
   MovieNightTieBreak,
   MovieNightVote,
   MovieNightVoteValue,
@@ -288,4 +290,227 @@ export function getTieBreakFrame(
     progress: elapsedMs / duration_ms,
     done: false,
   }
+}
+
+export const REEL_CARD_WIDTH = 132
+export const REEL_CARD_GAP = 12
+export const REEL_STEP = REEL_CARD_WIDTH + REEL_CARD_GAP
+export const REEL_LENGTH = 36
+export const REEL_WINNER_INDEX = 31
+export const QUICK_SPIN_DURATION_MS = 2500
+export const FINISHED_MOVIE_NIGHT_TTL_MS = 12 * 60 * 60 * 1000
+
+// Smooth ramp-up → fast cruise → long dramatic ease-out lookup table
+// Velocity profile: v(u) = u^1.2 * (1 - u)^3.0 (peaks at u ≈ 0.285)
+const SPIN_EASE_SAMPLES = 128
+const SPIN_EASE_LUT: number[] = (() => {
+  const raw: number[] = [0]
+  let acc = 0
+  for (let i = 1; i <= SPIN_EASE_SAMPLES; i++) {
+    const u = (i - 0.5) / SPIN_EASE_SAMPLES
+    acc += Math.pow(u, 1.2) * Math.pow(1 - u, 3.0)
+    raw.push(acc)
+  }
+  return raw.map((v) => v / acc)
+})()
+
+export function sampleSpinEase(p: number): number {
+  const clamped = Math.max(0, Math.min(1, p))
+  const scaled = clamped * SPIN_EASE_SAMPLES
+  const lo = Math.floor(scaled)
+  const hi = Math.min(SPIN_EASE_SAMPLES, lo + 1)
+  const frac = scaled - lo
+  return SPIN_EASE_LUT[lo] + (SPIN_EASE_LUT[hi] - SPIN_EASE_LUT[lo]) * frac
+}
+
+export function buildQuickSpinPlan(
+  pool: MediaItem[],
+  options: {
+    rng?: () => number
+    id?: string
+    durationMs?: number
+  } = {}
+): { spin: MovieNightSpin; deck: MediaItem[]; winner: MediaItem } | null {
+  if (pool.length === 0) return null
+
+  const rng = options.rng ?? Math.random
+  const id =
+    options.id ??
+    (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `qs-${Date.now()}-${rng().toString(36).slice(2, 8)}`)
+
+  if (pool.length === 1) {
+    const only = pool[0]
+    const key = mediaKey(only)
+    return {
+      spin: {
+        id,
+        reel_keys: [key],
+        winner_index: 0,
+        winner_key: key,
+        pool_size: 1,
+        overshoot_x: 0,
+        duration_ms: options.durationMs ?? 280,
+      },
+      deck: [only],
+      winner: only,
+    }
+  }
+
+  // Draw in shuffled passes so we cover as many distinct titles as possible with no adjacent repeats
+  const reel: MediaItem[] = []
+  let bag: MediaItem[] = []
+  while (reel.length < REEL_LENGTH) {
+    if (bag.length === 0) {
+      bag = [...pool]
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1))
+        ;[bag[i], bag[j]] = [bag[j], bag[i]]
+      }
+      if (reel.length > 0 && bag.length > 1 && mediaKey(bag[0]) === mediaKey(reel[reel.length - 1])) {
+        const swapIdx = 1 + Math.floor(rng() * (bag.length - 1))
+        ;[bag[0], bag[swapIdx]] = [bag[swapIdx], bag[0]]
+      }
+    }
+    reel.push(bag.shift()!)
+  }
+
+  const winner = reel[REEL_WINNER_INDEX]
+  const winnerKey = mediaKey(winner)
+  const reelKeys = reel.map((item) => mediaKey(item))
+
+  const seen = new Map<string, MediaItem>()
+  for (const item of reel) {
+    const key = mediaKey(item)
+    if (!seen.has(key)) seen.set(key, item)
+  }
+
+  const overshootSign = rng() > 0.5 ? 1 : -1
+  const overshootX = overshootSign * (Math.round((14 + rng() * 14) * 10) / 10)
+
+  return {
+    spin: {
+      id,
+      reel_keys: reelKeys,
+      winner_index: REEL_WINNER_INDEX,
+      winner_key: winnerKey,
+      pool_size: pool.length,
+      overshoot_x: overshootX,
+      duration_ms: options.durationMs ?? QUICK_SPIN_DURATION_MS,
+    },
+    deck: [...seen.values()],
+    winner,
+  }
+}
+
+export function resolveSpinReel(
+  spin: Pick<MovieNightSpin, 'reel_keys'>,
+  deck: MediaItem[]
+): MediaItem[] {
+  const byKey = new Map<string, MediaItem>()
+  for (const item of deck) {
+    byKey.set(mediaKey(item), item)
+  }
+  const result: MediaItem[] = []
+  for (const key of spin.reel_keys) {
+    const item = byKey.get(key)
+    if (item) result.push(item)
+  }
+  return result
+}
+
+export function getQuickSpinFrame(
+  spin: Pick<MovieNightSpin, 'reel_keys' | 'winner_index' | 'overshoot_x' | 'duration_ms'>,
+  elapsedMs: number
+): { offsetX: number; activeIndex: number; done: boolean } {
+  const count = spin.reel_keys.length
+  const maxIndex = Math.max(0, count - 1)
+  const clampedWinnerIdx = Math.max(0, Math.min(maxIndex, spin.winner_index))
+  const targetX = clampedWinnerIdx * REEL_STEP
+
+  if (count <= 1 || elapsedMs >= spin.duration_ms) {
+    return {
+      offsetX: targetX,
+      activeIndex: clampedWinnerIdx,
+      done: count <= 1 ? elapsedMs >= spin.duration_ms : true,
+    }
+  }
+
+  if (elapsedMs <= 0) {
+    return {
+      offsetX: 0,
+      activeIndex: 0,
+      done: false,
+    }
+  }
+
+  const t = Math.min(1, elapsedMs / spin.duration_ms)
+  let currentX: number
+  if (t < 0.89) {
+    const eased = sampleSpinEase(t / 0.89)
+    currentX = eased * (targetX + spin.overshoot_x)
+  } else {
+    const p = (t - 0.89) / 0.11
+    const settle = 1 - Math.pow(1 - p, 3)
+    currentX = targetX + spin.overshoot_x * (1 - settle)
+  }
+
+  const activeIndex = Math.max(0, Math.min(maxIndex, Math.round(currentX / REEL_STEP)))
+  return {
+    offsetX: currentX,
+    activeIndex,
+    done: false,
+  }
+}
+
+export function isRecentFinishedSession(
+  session: MovieNightSession,
+  nowMs = Date.now()
+): boolean {
+  if (session.status !== 'finished' || session.winner == null) return false
+  const updatedMs = Date.parse(session.updated_at)
+  if (!Number.isFinite(updatedMs)) return false
+  return nowMs - updatedMs <= FINISHED_MOVIE_NIGHT_TTL_MS
+}
+
+export function isLiveSpinInProgress(
+  session: MovieNightSession,
+  nowMs = Date.now()
+): boolean {
+  if (session.mode !== 'spin' || !session.spin?.ends_at) return false
+  const endsMs = Date.parse(session.spin.ends_at)
+  return Number.isFinite(endsMs) && endsMs > nowMs
+}
+
+export function pickBannerSessions(
+  sessions: MovieNightSession[],
+  nowMs = Date.now()
+): { active: MovieNightSession | null; recentFinished: MovieNightSession | null } {
+  const sorted = [...sessions].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+  let active: MovieNightSession | null = null
+  let recentFinished: MovieNightSession | null = null
+
+  for (const s of sorted) {
+    if (!active && (s.status === 'lobby' || s.status === 'active')) {
+      active = s
+    }
+    if (!recentFinished && isRecentFinishedSession(s, nowMs)) {
+      recentFinished = s
+    }
+    if (active && recentFinished) break
+  }
+
+  return { active, recentFinished }
+}
+
+export function formatRelativeMovieNightTime(iso: string, nowMs = Date.now()): string {
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return ''
+  const diffMs = Math.max(0, nowMs - ts)
+  const mins = Math.floor(diffMs / 60000)
+  if (mins < 1) return 'Just now'
+  if (mins < 60) return `${mins}m ago`
+  const hours = Math.floor(mins / 60)
+  return `${hours}h ago`
 }

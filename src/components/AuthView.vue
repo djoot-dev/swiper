@@ -3,6 +3,14 @@ import { ref } from 'vue'
 import { motion } from 'motion-v'
 import { Sparkles, ArrowRight, Loader2, Mail } from 'lucide-vue-next'
 import { supabase } from '../lib/supabase'
+import {
+  APP_BUILD_TIME,
+  APP_SEMVER,
+  APP_VERSION_LABEL,
+  formatBuildTime,
+} from '../lib/version'
+
+const buildTooltip = `Built ${formatBuildTime(APP_BUILD_TIME)} · v${APP_SEMVER}`
 
 const emit = defineEmits<{
   (e: 'authenticated'): void
@@ -286,6 +294,12 @@ async function submit() {
         <Sparkles class="h-3.5 w-3.5 text-amber-400" />
         <span>Personal taste stays private · Shared spaces sync live</span>
       </div>
+      <p
+        class="mt-2 text-center font-mono text-[10px] text-zinc-600"
+        :title="buildTooltip"
+      >
+        Swiper {{ APP_VERSION_LABEL }}
+      </p>
     </motion.div>
   </div>
 </template>
