@@ -1,16 +1,28 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  FINISHED_MOVIE_NIGHT_TTL_MS,
+  REEL_LENGTH,
+  REEL_STEP,
+  REEL_WINNER_INDEX,
   areSameTieCandidates,
+  buildQuickSpinPlan,
   buildRunoffDeck,
   buildTieBreakPlan,
+  formatRelativeMovieNightTime,
+  getQuickSpinFrame,
   getTieBreakFrame,
   getTieBreakStepTimestamps,
   getTopTieCandidates,
   getUnanimousMatches,
+  isLiveSpinInProgress,
+  isRecentFinishedSession,
+  mediaKey,
+  pickBannerSessions,
   rankMovieNightResults,
+  resolveSpinReel,
   type RunoffEntry,
 } from './movieNight'
-import type { MediaItem, MovieNightVote } from '../types'
+import type { MediaItem, MovieNightSession, MovieNightVote } from '../types'
 
 function makeItem(id: number, overrides: Partial<MediaItem> = {}): MediaItem {
   return {
@@ -215,5 +227,163 @@ describe('tie-break plan helpers', () => {
     expect(areSameTieCandidates(['movie:1', 'movie:1', 'movie:2'], ['movie:2', 'movie:1'])).toBe(true)
     expect(areSameTieCandidates(['movie:1', 'movie:2'], ['movie:1', 'movie:3'])).toBe(false)
     expect(areSameTieCandidates(['movie:1'], ['movie:1', 'movie:2'])).toBe(false)
+  })
+})
+
+describe('quick spin plan helpers', () => {
+  test('buildQuickSpinPlan returns null for empty pool', () => {
+    expect(buildQuickSpinPlan([])).toBeNull()
+  })
+
+  test('buildQuickSpinPlan handles single-item pool cleanly', () => {
+    const only = makeItem(42)
+    const plan = buildQuickSpinPlan([only], { id: 'qs-one', rng: () => 0.4 })
+    expect(plan).not.toBeNull()
+    expect(plan!.spin.id).toBe('qs-one')
+    expect(plan!.spin.reel_keys).toEqual(['movie:42'])
+    expect(plan!.spin.winner_index).toBe(0)
+    expect(plan!.spin.overshoot_x).toBe(0)
+    expect(plan!.deck).toEqual([only])
+    expect(plan!.winner).toEqual(only)
+  })
+
+  test('buildQuickSpinPlan builds 36-card reel with no adjacent duplicates and compact deck', () => {
+    const pool = [makeItem(1), makeItem(2), makeItem(3), makeItem(4)]
+    let seed = 0.13
+    const rng = () => {
+      seed = (seed * 9301 + 49297) % 233280
+      return seed / 233280
+    }
+    const plan = buildQuickSpinPlan(pool, { id: 'qs-multi', rng })
+    expect(plan).not.toBeNull()
+    expect(plan!.spin.reel_keys.length).toBe(REEL_LENGTH)
+    expect(plan!.spin.winner_index).toBe(REEL_WINNER_INDEX)
+    expect(plan!.spin.winner_key).toBe(plan!.spin.reel_keys[REEL_WINNER_INDEX])
+    expect(mediaKey(plan!.winner)).toBe(plan!.spin.winner_key)
+    for (let i = 1; i < plan!.spin.reel_keys.length; i++) {
+      expect(plan!.spin.reel_keys[i]).not.toBe(plan!.spin.reel_keys[i - 1])
+    }
+    const deckKeys = new Set(plan!.deck.map((d) => mediaKey(d)))
+    expect(deckKeys.size).toBe(plan!.deck.length)
+    for (const key of plan!.spin.reel_keys) {
+      expect(deckKeys.has(key)).toBe(true)
+    }
+  })
+
+  test('resolveSpinReel maps keys into ordered MediaItems', () => {
+    const items = [makeItem(1), makeItem(2)]
+    const reel = resolveSpinReel({ reel_keys: ['movie:2', 'movie:1', 'movie:999', 'movie:2'] }, items)
+    expect(reel.map((r) => r.tmdb_id)).toEqual([2, 1, 2])
+  })
+
+  test('getQuickSpinFrame evaluates deterministic timeline and snaps at end', () => {
+    const plan = buildQuickSpinPlan([makeItem(1), makeItem(2), makeItem(3)], {
+      id: 'qs-frame',
+      rng: () => 0.6,
+    })!
+
+    const start = getQuickSpinFrame(plan.spin, 0)
+    expect(start).toEqual({ offsetX: 0, activeIndex: 0, done: false })
+
+    const early = getQuickSpinFrame(plan.spin, 400)
+    const mid = getQuickSpinFrame(plan.spin, 1200)
+    expect(early.done).toBe(false)
+    expect(mid.done).toBe(false)
+    expect(mid.offsetX).toBeGreaterThan(early.offsetX)
+    expect(getQuickSpinFrame(plan.spin, 1200)).toEqual(mid)
+
+    const end = getQuickSpinFrame(plan.spin, plan.spin.duration_ms)
+    expect(end).toEqual({
+      offsetX: plan.spin.winner_index * REEL_STEP,
+      activeIndex: plan.spin.winner_index,
+      done: true,
+    })
+  })
+})
+
+describe('movie night persistence helpers', () => {
+  function makeSession(overrides: Partial<MovieNightSession>): MovieNightSession {
+    return {
+      id: 's1',
+      profile_id: 'p1',
+      created_by: 'u1',
+      mode: 'runoff',
+      status: 'finished',
+      filters: { pool: 'watch_together', mediaType: 'both', maxRuntime: null, deckSize: 15 },
+      deck: [],
+      winner: makeItem(1),
+      created_at: '2026-12-29T08:00:00Z',
+      updated_at: '2026-12-29T08:00:00Z',
+      ...overrides,
+    }
+  }
+
+  const baseNow = Date.parse('2026-12-29T09:00:00Z')
+
+  test('isRecentFinishedSession respects 12h TTL and winner requirement', () => {
+    const fresh = makeSession({ updated_at: new Date(baseNow - 60_000).toISOString() })
+    const exactBoundary = makeSession({
+      updated_at: new Date(baseNow - FINISHED_MOVIE_NIGHT_TTL_MS).toISOString(),
+    })
+    const expired = makeSession({
+      updated_at: new Date(baseNow - FINISHED_MOVIE_NIGHT_TTL_MS - 1).toISOString(),
+    })
+    const noWinner = makeSession({ winner: null })
+
+    expect(isRecentFinishedSession(fresh, baseNow)).toBe(true)
+    expect(isRecentFinishedSession(exactBoundary, baseNow)).toBe(true)
+    expect(isRecentFinishedSession(expired, baseNow)).toBe(false)
+    expect(isRecentFinishedSession(noWinner, baseNow)).toBe(false)
+  })
+
+  test('isLiveSpinInProgress detects active spin window', () => {
+    const live = makeSession({
+      mode: 'spin',
+      spin: {
+        id: 'sp1',
+        reel_keys: ['movie:1'],
+        winner_index: 0,
+        winner_key: 'movie:1',
+        pool_size: 1,
+        overshoot_x: 0,
+        duration_ms: 2500,
+        ends_at: new Date(baseNow + 1500).toISOString(),
+      },
+    })
+    const done = makeSession({
+      mode: 'spin',
+      spin: {
+        ...live.spin!,
+        ends_at: new Date(baseNow - 100).toISOString(),
+      },
+    })
+    expect(isLiveSpinInProgress(live, baseNow)).toBe(true)
+    expect(isLiveSpinInProgress(done, baseNow)).toBe(false)
+  })
+
+  test('pickBannerSessions returns newest active and newest recent finished', () => {
+    const oldFinished = makeSession({
+      id: 'fin-old',
+      updated_at: '2026-12-29T07:00:00Z',
+    })
+    const newFinished = makeSession({
+      id: 'fin-new',
+      updated_at: '2026-12-29T08:30:00Z',
+    })
+    const active = makeSession({
+      id: 'act-1',
+      status: 'active',
+      winner: null,
+      updated_at: '2026-12-29T08:45:00Z',
+    })
+    const picked = pickBannerSessions([oldFinished, active, newFinished], baseNow)
+    expect(picked.active?.id).toBe('act-1')
+    expect(picked.recentFinished?.id).toBe('fin-new')
+  })
+
+  test('formatRelativeMovieNightTime formats minutes and hours', () => {
+    expect(formatRelativeMovieNightTime(new Date(baseNow - 30_000).toISOString(), baseNow)).toBe('Just now')
+    expect(formatRelativeMovieNightTime(new Date(baseNow - 5 * 60_000).toISOString(), baseNow)).toBe('5m ago')
+    expect(formatRelativeMovieNightTime(new Date(baseNow - 3 * 3600_000).toISOString(), baseNow)).toBe('3h ago')
   })
 })

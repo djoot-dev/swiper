@@ -13,6 +13,9 @@ import {
   Sparkles,
   Search,
   Check,
+  Shuffle,
+  Trophy,
+  X,
 } from 'lucide-vue-next'
 import type {
   MediaFilter,
@@ -25,6 +28,12 @@ import type {
 } from '../types'
 import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
+import {
+  formatRelativeMovieNightTime,
+  isLiveSpinInProgress,
+  isRecentFinishedSession,
+  pickBannerSessions,
+} from '../lib/movieNight'
 import MediaDetailModal from './MediaDetailModal.vue'
 import MovieNightModal from './MovieNightModal.vue'
 
@@ -65,15 +74,49 @@ const sortBy = ref<'recent' | 'rating' | 'year' | 'title'>('recent')
 
 const selectedMedia = ref<MediaItem | null>(null)
 
+const DISMISSED_MOVIE_NIGHT_KEY = 'swiper_dismissed_movie_night_key'
+
+function readDismissedKey(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(DISMISSED_MOVIE_NIGHT_KEY) : null
+  } catch {
+    return null
+  }
+}
+
 const showMovieNight = ref(false)
 const activeMovieNight = ref<MovieNightSession | null>(null)
+const recentFinishedMovieNight = ref<MovieNightSession | null>(null)
+const dismissedFinishedKey = ref<string | null>(readDismissedKey())
 const movieNightInitial = ref<MovieNightSession | null>(null)
+const nowTick = ref(Date.now())
 let movieNightChannel: RealtimeChannel | null = null
+let nowTickTimer: ReturnType<typeof setInterval> | null = null
+let liveSpinEndTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleLiveSpinFlip(session: MovieNightSession | null) {
+  if (liveSpinEndTimer) {
+    clearTimeout(liveSpinEndTimer)
+    liveSpinEndTimer = null
+  }
+  if (!session || !isLiveSpinInProgress(session, Date.now()) || !session.spin?.ends_at) return
+  const remainingMs = Date.parse(session.spin.ends_at) - Date.now()
+  if (remainingMs > 0) {
+    liveSpinEndTimer = setTimeout(() => {
+      liveSpinEndTimer = null
+      nowTick.value = Date.now()
+    }, remainingMs + 100)
+  }
+}
 
 function cleanupMovieNightChannel() {
   if (movieNightChannel) {
     supabase.removeChannel(movieNightChannel)
     movieNightChannel = null
+  }
+  if (liveSpinEndTimer) {
+    clearTimeout(liveSpinEndTimer)
+    liveSpinEndTimer = null
   }
 }
 
@@ -82,19 +125,25 @@ async function syncMovieNightSession() {
   const profile = props.activeProfile
   if (!profile) {
     activeMovieNight.value = null
+    recentFinishedMovieNight.value = null
     return
   }
+
+  nowTick.value = Date.now()
 
   const { data } = await supabase
     .from('movie_night_sessions')
     .select('*')
     .eq('profile_id', profile.id)
-    .in('status', ['lobby', 'active'])
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle()
+    .in('status', ['lobby', 'active', 'finished'])
+    .order('updated_at', { ascending: false })
+    .limit(5)
 
-  activeMovieNight.value = (data as MovieNightSession | null) ?? null
+  const rows = (data as MovieNightSession[] | null) ?? []
+  const picked = pickBannerSessions(rows, nowTick.value)
+  activeMovieNight.value = picked.active
+  recentFinishedMovieNight.value = picked.recentFinished
+  scheduleLiveSpinFlip(picked.recentFinished)
 
   movieNightChannel = supabase
     .channel(`movie-night-banner:${profile.id}`)
@@ -107,23 +156,52 @@ async function syncMovieNightSession() {
         filter: `profile_id=eq.${profile.id}`,
       },
       (payload) => {
+        nowTick.value = Date.now()
         if (payload.eventType === 'DELETE') {
           const oldId = (payload.old as Partial<MovieNightSession>)?.id
           if (oldId && activeMovieNight.value?.id === oldId) {
             activeMovieNight.value = null
+          }
+          if (oldId && recentFinishedMovieNight.value?.id === oldId) {
+            recentFinishedMovieNight.value = null
           }
           return
         }
         const row = payload.new as MovieNightSession
         if (row.status === 'lobby' || row.status === 'active') {
           activeMovieNight.value = row
-        } else if (activeMovieNight.value?.id === row.id) {
-          activeMovieNight.value = null
+        } else if (row.status === 'finished') {
+          if (activeMovieNight.value?.id === row.id) {
+            activeMovieNight.value = null
+          }
+          if (isRecentFinishedSession(row, nowTick.value)) {
+            recentFinishedMovieNight.value = row
+            scheduleLiveSpinFlip(row)
+          }
+        } else {
+          if (activeMovieNight.value?.id === row.id) {
+            activeMovieNight.value = null
+          }
+          if (recentFinishedMovieNight.value?.id === row.id) {
+            recentFinishedMovieNight.value = null
+          }
         }
       }
     )
     .subscribe()
 }
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    nowTick.value = Date.now()
+    void syncMovieNightSession()
+  }
+}
+
+document.addEventListener('visibilitychange', handleVisibilityChange)
+nowTickTimer = setInterval(() => {
+  nowTick.value = Date.now()
+}, 60000)
 
 watch(
   () => props.activeProfile?.id,
@@ -134,19 +212,82 @@ watch(
 )
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (nowTickTimer) {
+    clearInterval(nowTickTimer)
+    nowTickTimer = null
+  }
   cleanupMovieNightChannel()
 })
 
-function openNewMovieNight() {
-  movieNightInitial.value = activeMovieNight.value
+const visibleRecentFinished = computed<MovieNightSession | null>(() => {
+  if (activeMovieNight.value) return null
+  const recent = recentFinishedMovieNight.value
+  if (!recent) return null
+  if (!isRecentFinishedSession(recent, nowTick.value)) return null
+  const key = `${recent.id}:${recent.updated_at}`
+  if (key === dismissedFinishedKey.value) return null
+  return recent
+})
+
+const isRecentLiveSpin = computed(() =>
+  visibleRecentFinished.value ? isLiveSpinInProgress(visibleRecentFinished.value, nowTick.value) : false
+)
+
+function openMovieNight(initial: MovieNightSession | null) {
+  movieNightInitial.value = initial
   showMovieNight.value = true
 }
 
+function openActiveOrNewMovieNight() {
+  openMovieNight(activeMovieNight.value)
+}
+
+function openFinishedMovieNight() {
+  openMovieNight(visibleRecentFinished.value)
+}
+
+function openFreshMovieNight() {
+  openMovieNight(null)
+}
+
+function dismissRecentFinished() {
+  const recent = visibleRecentFinished.value
+  if (!recent) return
+  const key = `${recent.id}:${recent.updated_at}`
+  dismissedFinishedKey.value = key
+  try {
+    localStorage.setItem(DISMISSED_MOVIE_NIGHT_KEY, key)
+  } catch {
+    // localStorage unavailable
+  }
+}
+
 function onMovieNightSessionChanged(next: MovieNightSession | null) {
-  if (next && (next.status === 'lobby' || next.status === 'active')) {
-    activeMovieNight.value = next
-  } else {
+  nowTick.value = Date.now()
+  if (!next) {
     activeMovieNight.value = null
+    return
+  }
+  if (next.status === 'lobby' || next.status === 'active') {
+    activeMovieNight.value = next
+    return
+  }
+  if (next.status === 'finished') {
+    if (activeMovieNight.value?.id === next.id) {
+      activeMovieNight.value = null
+    }
+    if (isRecentFinishedSession(next, nowTick.value)) {
+      recentFinishedMovieNight.value = next
+      scheduleLiveSpinFlip(next)
+    }
+    return
+  }
+  if (activeMovieNight.value?.id === next.id) {
+    activeMovieNight.value = null
+  }
+  if (recentFinishedMovieNight.value?.id === next.id) {
+    recentFinishedMovieNight.value = null
   }
 }
 
@@ -283,6 +424,7 @@ const movieNightEntries = computed(() =>
 const showMovieNightButton = computed(() => {
   if (!props.activeProfile) return false
   if (activeMovieNight.value) return true
+  if (visibleRecentFinished.value) return true
   if (props.activeProfile.type === 'shared') {
     return subTab.value === 'matches' && matches.value.length >= 1
   }
@@ -432,7 +574,110 @@ function onDetailRemove(item: MediaItem) {
       v-if="showMovieNightButton"
       class="mb-2.5"
     >
+      <div
+        v-if="visibleRecentFinished && visibleRecentFinished.winner"
+        class="rounded-2xl border p-2.5 transition"
+        :class="
+          isRecentLiveSpin
+            ? 'border-emerald-400/50 bg-emerald-500/15'
+            : 'border-amber-400/35 bg-gradient-to-br from-amber-400/15 via-zinc-900/90 to-zinc-900'
+        "
+      >
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span
+              v-if="isRecentLiveSpin"
+              class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200"
+            >
+              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              Quick Spin live…
+            </span>
+            <span
+              v-else
+              class="inline-flex shrink-0 items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-amber-300"
+            >
+              <Trophy class="h-3 w-3" />
+              Tonight's Pick
+            </span>
+            <span class="truncate text-[10px] text-zinc-400">
+              · {{ visibleRecentFinished.mode === 'spin' ? 'Quick Spin' : 'Runoff' }}
+              <template v-if="formatRelativeMovieNightTime(visibleRecentFinished.updated_at, nowTick)">
+                · {{ formatRelativeMovieNightTime(visibleRecentFinished.updated_at, nowTick) }}
+              </template>
+            </span>
+          </div>
+          <button
+            type="button"
+            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-400 transition hover:bg-white/10 hover:text-white"
+            aria-label="Dismiss pick"
+            @click="dismissRecentFinished"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2.5">
+          <button
+            type="button"
+            class="h-14 w-10 shrink-0 overflow-hidden rounded-lg bg-zinc-800"
+            @click="selectedMedia = visibleRecentFinished.winner"
+          >
+            <img
+              v-if="posterUrl(visibleRecentFinished.winner.poster_path)"
+              :src="posterUrl(visibleRecentFinished.winner.poster_path)!"
+              :alt="visibleRecentFinished.winner.title"
+              class="h-full w-full object-cover"
+            />
+          </button>
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-bold text-white">
+              {{ visibleRecentFinished.winner.title }}
+            </p>
+            <p class="truncate text-[11px] text-zinc-400">
+              {{ visibleRecentFinished.winner.release_year }}
+              <span v-if="visibleRecentFinished.winner.runtime">
+                · {{ visibleRecentFinished.winner.runtime }}m
+              </span>
+              · ★ {{ Number(visibleRecentFinished.winner.vote_average ?? 0).toFixed(1) }}
+            </p>
+          </div>
+        </div>
+
+        <div class="mt-2.5 grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            class="rounded-xl bg-amber-400 py-1.5 text-[11px] font-bold text-zinc-950 transition hover:bg-amber-300"
+            @click="selectedMedia = visibleRecentFinished.winner"
+          >
+            Details
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center justify-center gap-1 rounded-xl border border-amber-400/35 bg-amber-400/15 py-1.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/25"
+            @click="openFinishedMovieNight"
+          >
+            <Shuffle v-if="visibleRecentFinished.mode === 'spin'" class="h-3 w-3" />
+            <Trophy v-else class="h-3 w-3" />
+            {{
+              visibleRecentFinished.mode === 'spin'
+                ? isRecentLiveSpin
+                  ? 'Watch spin'
+                  : 'Spin again'
+                : 'Results'
+            }}
+          </button>
+          <button
+            type="button"
+            class="rounded-xl border border-white/10 bg-white/5 py-1.5 text-[11px] font-semibold text-zinc-200 transition hover:bg-white/10"
+            @click="openFreshMovieNight"
+          >
+            New
+          </button>
+        </div>
+      </div>
+
       <button
+        v-else
         type="button"
         class="inline-flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition"
         :class="
@@ -440,7 +685,7 @@ function onDetailRemove(item: MediaItem) {
             ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
             : 'border-amber-400/40 bg-gradient-to-r from-amber-400/20 to-amber-500/15 text-amber-200 hover:from-amber-400/30 hover:to-amber-500/25'
         "
-        @click="openNewMovieNight"
+        @click="openActiveOrNewMovieNight"
       >
         <Clapperboard class="h-3.5 w-3.5 shrink-0" />
         <span class="truncate">

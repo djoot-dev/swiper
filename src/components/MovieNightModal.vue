@@ -18,6 +18,7 @@ import type {
   MediaItem,
   MovieNightFilters,
   MovieNightSession,
+  MovieNightSpin,
   MovieNightTieBreak,
   MovieNightVote,
   MovieNightVoteValue,
@@ -29,14 +30,20 @@ import type {
 import { supabase } from '../lib/supabase'
 import { posterUrl } from '../lib/tmdb'
 import {
+  REEL_CARD_GAP,
+  REEL_CARD_WIDTH,
+  REEL_STEP,
   areSameTieCandidates,
+  buildQuickSpinPlan,
   buildRunoffDeck,
   buildTieBreakPlan,
+  getQuickSpinFrame,
   getTieBreakFrame,
   getTopTieCandidates,
   getUnanimousMatches,
   mediaKey,
   rankMovieNightResults,
+  resolveSpinReel,
   type RankedMovieNightItem,
   type RunoffEntry,
 } from '../lib/movieNight'
@@ -72,12 +79,6 @@ const actionBusy = ref(false)
 const errorMsg = ref('')
 
 // Quick Spin state
-const REEL_CARD_WIDTH = 132
-const REEL_CARD_GAP = 12
-const REEL_STEP = REEL_CARD_WIDTH + REEL_CARD_GAP
-const REEL_LENGTH = 36
-const REEL_WINNER_INDEX = 31
-
 const spinWinner = ref<MediaItem | null>(null)
 const spinReel = ref<MediaItem[]>([])
 const spinActiveIndex = ref(0)
@@ -85,9 +86,13 @@ const spinOffsetX = ref(0)
 const spinTickPulse = ref(false)
 const spinBurstKey = ref(0)
 const spinPoolSize = ref(0)
+const startingQuickSpin = ref(false)
 const quickSpinning = ref(false)
-const showSpinResult = ref(false)
+const showSpinResult = ref(props.initialSession?.mode === 'spin')
 const spinSettled = ref(false)
+const activeQuickSpinId = ref<string | null>(null)
+const activeQuickSpin = ref<MovieNightSpin | null>(null)
+const spaceOnlineUserIds = ref<Set<string>>(new Set([props.currentUserId]))
 
 interface SparkParticle {
   id: number
@@ -174,7 +179,9 @@ const tieBreakProgress = ref(0)
 const tieBreakBurstKey = ref(0)
 
 let channel: RealtimeChannel | null = null
+let spaceChannel: RealtimeChannel | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let spacePollTimer: ReturnType<typeof setInterval> | null = null
 let serverClockOffsetMs: number | null = null
 let tieBreakRaf: number | null = null
 let tieBreakStartFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -183,6 +190,9 @@ let tieBreakReducedTimer: ReturnType<typeof setTimeout> | null = null
 let quickSpinRaf: number | null = null
 let quickSpinTickTimer: ReturnType<typeof setTimeout> | null = null
 let quickSpinFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let quickSpinStartFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let quickSpinPendingDbTimer: ReturnType<typeof setTimeout> | null = null
+const spaceMountMs = Date.now()
 
 const memberNameById = computed(() => {
   const map = new Map<string, string>()
@@ -330,10 +340,16 @@ const canUndoLastVote = computed(() => myVotedCount.value > 0 && session.value?.
 const isHost = computed(() => session.value?.created_by === props.currentUserId)
 const isPersonal = computed(() => props.profile.type === 'personal')
 
+const quickSpinTriggerName = computed<string | null>(() => {
+  if (isPersonal.value || !activeQuickSpin.value?.triggered_by) return null
+  return memberNameById.value.get(activeQuickSpin.value.triggered_by) ?? 'Member'
+})
+
 const phase = computed<'setup' | 'spin' | 'lobby' | 'runoff' | 'results'>(() => {
   if (!session.value) {
     return showSpinResult.value ? 'spin' : 'setup'
   }
+  if (session.value.mode === 'spin') return 'spin'
   if (session.value.status === 'lobby') return 'lobby'
   if (session.value.status === 'finished' || viewingResults.value) return 'results'
   return 'runoff'
@@ -360,10 +376,22 @@ watch(
   () => props.initialSession,
   (next) => {
     if (next && next.id !== session.value?.id) {
+      cleanupChannel()
       resetTieBreakState()
       session.value = next
-      viewingResults.value = next.status === 'finished'
-      void loadVotesAndSubscribe(next.id)
+      if (next.mode === 'spin') {
+        setupMode.value = 'spin'
+        if (next.filters) {
+          setupFilters.value = { ...setupFilters.value, ...next.filters }
+        }
+        showSpinResult.value = true
+        viewingResults.value = false
+        syncQuickSpinFromSession(next, 'init')
+      } else {
+        showSpinResult.value = false
+        viewingResults.value = next.status === 'finished'
+        void loadVotesAndSubscribe(next.id)
+      }
     }
   }
 )
@@ -600,13 +628,50 @@ function cancelQuickSpin() {
     clearTimeout(quickSpinFallbackTimer)
     quickSpinFallbackTimer = null
   }
+  if (quickSpinStartFallbackTimer) {
+    clearTimeout(quickSpinStartFallbackTimer)
+    quickSpinStartFallbackTimer = null
+  }
+  if (quickSpinPendingDbTimer) {
+    clearTimeout(quickSpinPendingDbTimer)
+    quickSpinPendingDbTimer = null
+  }
   spinTickPulse.value = false
   quickSpinning.value = false
+  startingQuickSpin.value = false
+}
+
+function startNewMovieNight(mode?: 'runoff' | 'spin') {
+  cleanupChannel()
+  resetTieBreakState()
+  cancelQuickSpin()
+  session.value = null
+  votes.value = []
+  viewingResults.value = false
+  showSpinResult.value = false
+  activeQuickSpinId.value = null
+  activeQuickSpin.value = null
+  spinWinner.value = null
+  spinReel.value = []
+  spinSettled.value = false
+  spinActiveIndex.value = 0
+  spinOffsetX.value = 0
+  if (mode) setupMode.value = mode
 }
 
 function closeQuickSpin() {
-  cancelQuickSpin()
-  showSpinResult.value = false
+  startNewMovieNight('spin')
+}
+
+function cleanupSpaceChannel() {
+  if (spacePollTimer) {
+    clearInterval(spacePollTimer)
+    spacePollTimer = null
+  }
+  if (spaceChannel) {
+    supabase.removeChannel(spaceChannel)
+    spaceChannel = null
+  }
 }
 
 function cleanupChannel() {
@@ -623,13 +688,19 @@ function cleanupChannel() {
 }
 
 function handleVisibilityChange() {
-  if (document.visibilityState === 'visible' && session.value) {
+  if (document.visibilityState !== 'visible') return
+  if (session.value && session.value.mode !== 'spin') {
     void refreshSessionAndVotes(session.value.id)
+  } else if (!isPersonal.value) {
+    void refreshLatestQuickSpin(true)
   }
 }
 
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  if (!isPersonal.value) {
+    setupSpaceChannel()
+  }
 })
 
 async function loadVotesAndSubscribe(sessionId: string) {
@@ -735,12 +806,22 @@ async function loadVotesAndSubscribe(sessionId: string) {
 }
 
 if (session.value) {
-  void loadVotesAndSubscribe(session.value.id)
+  if (session.value.mode === 'spin') {
+    setupMode.value = 'spin'
+    if (session.value.filters) {
+      setupFilters.value = { ...setupFilters.value, ...session.value.filters }
+    }
+    showSpinResult.value = true
+    syncQuickSpinFromSession(session.value, 'init')
+  } else {
+    void loadVotesAndSubscribe(session.value.id)
+  }
 }
 
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   cleanupChannel()
+  cleanupSpaceChannel()
 })
 
 async function createSession() {
@@ -1051,36 +1132,286 @@ async function spinTieBreaker() {
   }
 }
 
-function buildSpinReel(pool: MediaItem[]): { reel: MediaItem[]; winner: MediaItem; winnerIndex: number } {
-  if (pool.length === 1) {
-    return { reel: [pool[0]], winner: pool[0], winnerIndex: 0 }
+function isValidQuickSpin(value: unknown): value is MovieNightSpin {
+  if (!value || typeof value !== 'object') return false
+  const sp = value as Partial<MovieNightSpin>
+  return (
+    typeof sp.id === 'string' &&
+    Array.isArray(sp.reel_keys) &&
+    sp.reel_keys.length > 0 &&
+    typeof sp.winner_index === 'number' &&
+    typeof sp.winner_key === 'string' &&
+    typeof sp.duration_ms === 'number'
+  )
+}
+
+function preloadReelPosters(reel: MediaItem[]) {
+  const seenUrls = new Set<string>()
+  for (const item of reel) {
+    const url = posterUrl(item.poster_path)
+    if (url && !seenUrls.has(url)) {
+      seenUrls.add(url)
+      const img = new Image()
+      img.src = url
+    }
+  }
+}
+
+function applyQuickSpinSettled(spin: MovieNightSpin, deckItems: MediaItem[]) {
+  cancelQuickSpin()
+  const reel = resolveSpinReel(spin, deckItems)
+  if (reel.length === 0) return
+  const clampedIdx = Math.max(0, Math.min(reel.length - 1, spin.winner_index))
+  activeQuickSpinId.value = spin.id
+  activeQuickSpin.value = spin
+  spinReel.value = reel
+  spinWinner.value = reel[clampedIdx] ?? null
+  spinPoolSize.value = spin.pool_size || deckItems.length
+  spinOffsetX.value = clampedIdx * REEL_STEP
+  spinActiveIndex.value = clampedIdx
+  quickSpinning.value = false
+  spinSettled.value = true
+  showSpinResult.value = true
+}
+
+function playQuickSpin(spin: MovieNightSpin, deckItems: MediaItem[], initialElapsedMs = 0) {
+  cancelQuickSpin()
+  const reel = resolveSpinReel(spin, deckItems)
+  if (reel.length === 0) return
+  const clampedIdx = Math.max(0, Math.min(reel.length - 1, spin.winner_index))
+
+  errorMsg.value = ''
+  activeQuickSpinId.value = spin.id
+  activeQuickSpin.value = spin
+  spinReel.value = reel
+  spinWinner.value = reel[clampedIdx] ?? null
+  spinPoolSize.value = spin.pool_size || deckItems.length
+  spinSettled.value = false
+  showSpinResult.value = true
+
+  preloadReelPosters(reel)
+
+  const finishSpin = () => {
+    quickSpinRaf = null
+    quickSpinFallbackTimer = null
+    spinOffsetX.value = clampedIdx * REEL_STEP
+    spinActiveIndex.value = clampedIdx
+    quickSpinning.value = false
+    spinSettled.value = true
+    spinBurstKey.value += 1
+    try {
+      navigator.vibrate?.([16, 28, 24])
+    } catch {
+      // Haptics not supported
+    }
   }
 
-  // Draw in shuffled passes so we cover as many distinct titles as possible with no adjacent repeats
-  const reel: MediaItem[] = []
-  let bag: MediaItem[] = []
-  while (reel.length < REEL_LENGTH) {
-    if (bag.length === 0) {
-      bag = [...pool]
-      for (let i = bag.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1))
-        ;[bag[i], bag[j]] = [bag[j], bag[i]]
-      }
-      // Avoid repeating the previous item at the boundary between passes
-      if (reel.length > 0 && bag.length > 1 && mediaKey(bag[0]) === mediaKey(reel[reel.length - 1])) {
-        const swapIdx = 1 + Math.floor(Math.random() * (bag.length - 1))
-        ;[bag[0], bag[swapIdx]] = [bag[swapIdx], bag[0]]
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+  if (reel.length === 1 || prefersReduced) {
+    quickSpinning.value = true
+    const remaining = Math.max(150, spin.duration_ms - initialElapsedMs)
+    quickSpinFallbackTimer = setTimeout(finishSpin, prefersReduced ? Math.min(remaining, 150) : remaining)
+    return
+  }
+
+  quickSpinning.value = true
+  const startTime = performance.now() - Math.max(0, initialElapsedMs)
+  let lastTickIndex = -1
+  let lastTickAt = 0
+
+  const animate = (now: number) => {
+    const elapsed = now - startTime
+    const frame = getQuickSpinFrame(spin, elapsed)
+    spinOffsetX.value = frame.offsetX
+
+    if (frame.done) {
+      finishSpin()
+      return
+    }
+
+    if (frame.activeIndex !== lastTickIndex) {
+      lastTickIndex = frame.activeIndex
+      spinActiveIndex.value = frame.activeIndex
+      if (now - lastTickAt >= 42) {
+        lastTickAt = now
+        triggerTickPulse()
       }
     }
-    const next = bag.shift()!
-    reel.push(next)
+
+    quickSpinRaf = requestAnimationFrame(animate)
   }
 
-  return {
-    reel,
-    winner: reel[REEL_WINNER_INDEX],
-    winnerIndex: REEL_WINNER_INDEX,
+  quickSpinRaf = requestAnimationFrame(animate)
+}
+
+function syncQuickSpinFromSession(
+  incoming: MovieNightSession,
+  source: 'postgres' | 'poll' | 'init' | 'broadcast'
+) {
+  if (incoming.mode !== 'spin' || !isValidQuickSpin(incoming.spin)) return
+  // Never interrupt an active runoff
+  if (session.value && session.value.mode !== 'spin' && session.value.status !== 'finished') {
+    return
   }
+  const spin = incoming.spin
+  if (spin.id === activeQuickSpinId.value) return
+
+  if (source === 'broadcast') {
+    if (quickSpinStartFallbackTimer) {
+      clearTimeout(quickSpinStartFallbackTimer)
+      quickSpinStartFallbackTimer = null
+    }
+    if (quickSpinPendingDbTimer) {
+      clearTimeout(quickSpinPendingDbTimer)
+      quickSpinPendingDbTimer = null
+    }
+    startingQuickSpin.value = false
+    session.value = incoming
+    if (incoming.filters) {
+      setupFilters.value = { ...setupFilters.value, ...incoming.filters }
+    }
+    emit('sessionChanged', incoming)
+    playQuickSpin(spin, incoming.deck ?? [], 0)
+    return
+  }
+
+  if (source === 'postgres') {
+    if (!isPersonal.value) {
+      if (quickSpinPendingDbTimer) clearTimeout(quickSpinPendingDbTimer)
+      quickSpinPendingDbTimer = setTimeout(() => {
+        quickSpinPendingDbTimer = null
+        if (activeQuickSpinId.value !== spin.id) {
+          session.value = incoming
+          if (incoming.filters) {
+            setupFilters.value = { ...setupFilters.value, ...incoming.filters }
+          }
+          emit('sessionChanged', incoming)
+          playQuickSpin(spin, incoming.deck ?? [], 220)
+        }
+      }, 180)
+      return
+    }
+    session.value = incoming
+    emit('sessionChanged', incoming)
+    playQuickSpin(spin, incoming.deck ?? [], 0)
+    return
+  }
+
+  // init / poll
+  const approxNow = Date.now() + (serverClockOffsetMs ?? 0)
+  const startedMs = spin.started_at ? Date.parse(spin.started_at) : NaN
+  const endsMs = spin.ends_at
+    ? Date.parse(spin.ends_at)
+    : Number.isFinite(startedMs)
+      ? startedMs + spin.duration_ms
+      : NaN
+
+  session.value = incoming
+  if (incoming.filters) {
+    setupFilters.value = { ...setupFilters.value, ...incoming.filters }
+  }
+  emit('sessionChanged', incoming)
+
+  if (Number.isFinite(endsMs) && approxNow >= endsMs) {
+    applyQuickSpinSettled(spin, incoming.deck ?? [])
+    return
+  }
+
+  const elapsed = Number.isFinite(startedMs)
+    ? Math.max(0, Math.min(spin.duration_ms - 150, approxNow - startedMs))
+    : 0
+  playQuickSpin(spin, incoming.deck ?? [], elapsed)
+}
+
+async function refreshLatestQuickSpin(fromVisibility = false) {
+  if (isPersonal.value) return
+  if (session.value && session.value.mode !== 'spin' && session.value.status !== 'finished') {
+    return
+  }
+  const { data } = await supabase
+    .from('movie_night_sessions')
+    .select('*')
+    .eq('profile_id', props.profile.id)
+    .eq('mode', 'spin')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (!data) return
+  const latest = data as MovieNightSession
+  if (!isValidQuickSpin(latest.spin)) return
+  if (latest.spin.id === activeQuickSpinId.value) return
+
+  if (phase.value === 'setup') {
+    if (fromVisibility) return
+    const startedMs = latest.spin.started_at ? Date.parse(latest.spin.started_at) : NaN
+    if (!Number.isFinite(startedMs) || startedMs < spaceMountMs - 3000) return
+  } else if (phase.value !== 'spin') {
+    return
+  }
+
+  syncQuickSpinFromSession(latest, 'poll')
+}
+
+function setupSpaceChannel() {
+  cleanupSpaceChannel()
+  if (isPersonal.value) return
+
+  spaceChannel = supabase
+    .channel(`movie-night-space:${props.profile.id}`, {
+      config: {
+        presence: { key: props.currentUserId },
+        broadcast: { self: true },
+      },
+    })
+    .on('presence', { event: 'sync' }, () => {
+      if (!spaceChannel) return
+      const state = spaceChannel.presenceState()
+      const ids = new Set<string>(Object.keys(state))
+      ids.add(props.currentUserId)
+      spaceOnlineUserIds.value = ids
+    })
+    .on('broadcast', { event: 'quick_spin_start' }, ({ payload }) => {
+      if (!payload || typeof payload !== 'object') return
+      const incoming = (payload as { session?: unknown }).session as MovieNightSession | undefined
+      if (!incoming || typeof incoming !== 'object') return
+      syncQuickSpinFromSession(incoming, 'broadcast')
+    })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'movie_night_sessions',
+        filter: `profile_id=eq.${props.profile.id}`,
+      },
+      (payload) => {
+        if (!payload.new || typeof payload.new !== 'object') return
+        const row = payload.new as MovieNightSession
+        if (row.mode === 'spin' && isValidQuickSpin(row.spin)) {
+          if (!session.value || session.value.mode === 'spin') {
+            syncQuickSpinFromSession(row, 'postgres')
+          }
+        }
+      }
+    )
+    .subscribe(async (status) => {
+      if (status === 'SUBSCRIBED' && spaceChannel) {
+        await spaceChannel.track({
+          user_id: props.currentUserId,
+          online_at: new Date().toISOString(),
+        })
+      }
+    })
+
+  spacePollTimer = setInterval(() => {
+    if ((phase.value === 'setup' && setupMode.value === 'spin') || phase.value === 'spin') {
+      void refreshLatestQuickSpin(false)
+    }
+  }, 3000)
 }
 
 function triggerTickPulse() {
@@ -1097,129 +1428,95 @@ function triggerTickPulse() {
   }
 }
 
-// Smooth ramp-up → fast cruise → long dramatic ease-out lookup table
-// Velocity profile: v(u) = u^1.2 * (1 - u)^3.0 (peaks at u ≈ 0.285)
-const SPIN_EASE_SAMPLES = 128
-const SPIN_EASE_LUT: number[] = (() => {
-  const raw: number[] = [0]
-  let acc = 0
-  for (let i = 1; i <= SPIN_EASE_SAMPLES; i++) {
-    const u = (i - 0.5) / SPIN_EASE_SAMPLES
-    acc += Math.pow(u, 1.2) * Math.pow(1 - u, 3.0)
-    raw.push(acc)
-  }
-  return raw.map((v) => v / acc)
-})()
-
-function sampleSpinEase(p: number): number {
-  const clamped = Math.max(0, Math.min(1, p))
-  const scaled = clamped * SPIN_EASE_SAMPLES
-  const lo = Math.floor(scaled)
-  const hi = Math.min(SPIN_EASE_SAMPLES, lo + 1)
-  const frac = scaled - lo
-  return SPIN_EASE_LUT[lo] + (SPIN_EASE_LUT[hi] - SPIN_EASE_LUT[lo]) * frac
-}
-
-function runQuickSpin() {
+async function runQuickSpin() {
+  if (startingQuickSpin.value || quickSpinning.value) return
   const pool = buildRunoffDeck(props.matchEntries, { ...setupFilters.value, deckSize: null })
   if (pool.length === 0) {
     errorMsg.value = 'No matches fit those filters.'
     return
   }
 
-  cancelQuickSpin()
+  const plan = buildQuickSpinPlan(pool)
+  if (!plan) return
+
+  startingQuickSpin.value = true
   errorMsg.value = ''
-  showSpinResult.value = true
-  spinSettled.value = false
-  spinPoolSize.value = pool.length
 
-  const { reel, winner, winnerIndex } = buildSpinReel(pool)
-  spinReel.value = reel
-  spinWinner.value = winner
-  spinActiveIndex.value = 0
-  spinOffsetX.value = 0
+  const { data, error } = await supabase.rpc('start_movie_night_spin', {
+    p_profile_id: props.profile.id,
+    p_filters: setupFilters.value,
+    p_deck: plan.deck,
+    p_spin: plan.spin,
+    p_winner: plan.winner,
+    p_session_id: session.value?.mode === 'spin' ? session.value.id : null,
+  })
 
-  // Preload unique posters in the reel so frames flash crisply at high speed
-  const seenUrls = new Set<string>()
-  for (const item of reel) {
-    const url = posterUrl(item.poster_path)
-    if (url && !seenUrls.has(url)) {
-      seenUrls.add(url)
-      const img = new Image()
-      img.src = url
-    }
-  }
-
-  const prefersReduced =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-
-  const finishSpin = () => {
-    spinOffsetX.value = winnerIndex * REEL_STEP
-    spinActiveIndex.value = winnerIndex
-    quickSpinning.value = false
-    spinSettled.value = true
-    spinBurstKey.value += 1
-    try {
-      navigator.vibrate?.([16, 28, 24])
-    } catch {
-      // Haptics not supported
-    }
-  }
-
-  if (pool.length === 1 || prefersReduced) {
-    quickSpinning.value = true
-    quickSpinFallbackTimer = setTimeout(finishSpin, prefersReduced ? 120 : 280)
+  if (error || !data || typeof data !== 'object') {
+    startingQuickSpin.value = false
+    errorMsg.value = error?.message || 'Could not start Quick Spin.'
     return
   }
 
-  quickSpinning.value = true
-  const targetX = winnerIndex * REEL_STEP
-  // Authentic slight roulette overshoot that clicks back into dead center
-  const overshootSign = Math.random() > 0.5 ? 1 : -1
-  const overshootX = overshootSign * (14 + Math.random() * 14)
-  const durationMs = 2500
-  const startTime = performance.now()
-  let lastTickIndex = 0
-  let lastTickAt = 0
+  const res = data as {
+    session?: MovieNightSession
+    created?: boolean
+    server_now?: string
+  }
 
-  const animate = (now: number) => {
-    const elapsed = now - startTime
-    const t = Math.min(1, elapsed / durationMs)
+  if (!res.session || !isValidQuickSpin(res.session.spin)) {
+    startingQuickSpin.value = false
+    errorMsg.value = 'Received invalid Quick Spin response.'
+    return
+  }
 
-    let currentX: number
-    if (t < 0.89) {
-      // Smooth ramp-up, blazing mid-spin, and dramatic deceleration
-      const eased = sampleSpinEase(t / 0.89)
-      currentX = eased * (targetX + overshootX)
-    } else {
-      // Crisp magnetic settle back to dead center
-      const p = (t - 0.89) / 0.11
-      const settle = 1 - Math.pow(1 - p, 3)
-      currentX = targetX + overshootX * (1 - settle)
-    }
-
-    spinOffsetX.value = currentX
-    const idx = Math.max(0, Math.min(reel.length - 1, Math.round(currentX / REEL_STEP)))
-    if (idx !== lastTickIndex) {
-      lastTickIndex = idx
-      spinActiveIndex.value = idx
-      // Trigger tactile pulse synced to card crossings, throttled during peak burst
-      if (now - lastTickAt >= 42) {
-        lastTickAt = now
-        triggerTickPulse()
-      }
-    }
-
-    if (t < 1) {
-      quickSpinRaf = requestAnimationFrame(animate)
-    } else {
-      quickSpinRaf = null
-      finishSpin()
+  if (res.server_now) {
+    const serverMs = Date.parse(res.server_now)
+    if (Number.isFinite(serverMs)) {
+      serverClockOffsetMs = serverMs - Date.now()
     }
   }
 
-  quickSpinRaf = requestAnimationFrame(animate)
+  const nextSession = res.session
+  const nextSpin = nextSession.spin!
+  session.value = nextSession
+  showSpinResult.value = true
+  emit('sessionChanged', nextSession)
+
+  if (activeQuickSpinId.value === nextSpin.id) {
+    startingQuickSpin.value = false
+    return
+  }
+
+  if (isPersonal.value || !spaceChannel) {
+    startingQuickSpin.value = false
+    playQuickSpin(nextSpin, nextSession.deck ?? plan.deck, 0)
+    return
+  }
+
+  if (quickSpinStartFallbackTimer) clearTimeout(quickSpinStartFallbackTimer)
+  quickSpinStartFallbackTimer = setTimeout(() => {
+    quickSpinStartFallbackTimer = null
+    if (activeQuickSpinId.value !== nextSpin.id) {
+      startingQuickSpin.value = false
+      const approxNow = Date.now() + (serverClockOffsetMs ?? 0)
+      const startedMs = nextSpin.started_at ? Date.parse(nextSpin.started_at) : NaN
+      const elapsed = Number.isFinite(startedMs)
+        ? Math.max(0, Math.min(nextSpin.duration_ms - 150, approxNow - startedMs))
+        : 0
+      playQuickSpin(nextSpin, nextSession.deck ?? plan.deck, elapsed)
+    }
+  }, 450)
+
+  if (res.created) {
+    void spaceChannel.send({
+      type: 'broadcast',
+      event: 'quick_spin_start',
+      payload: {
+        session: nextSession,
+        _sender: props.currentUserId,
+      },
+    })
+  }
 }
 
 function voteChipClass(vote?: MovieNightVoteValue): string {
@@ -1442,6 +1739,28 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
       </div>
 
       <div class="mt-auto pt-6">
+        <div
+          v-if="!isPersonal && setupMode === 'spin' && members.length > 1"
+          class="mb-3 flex flex-wrap items-center justify-center gap-1.5"
+        >
+          <span
+            v-for="m in members"
+            :key="m.user_id"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-medium"
+            :class="
+              spaceOnlineUserIds.has(m.user_id)
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                : 'border-white/10 bg-white/5 text-zinc-500'
+            "
+          >
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="spaceOnlineUserIds.has(m.user_id) ? 'bg-emerald-400' : 'bg-zinc-600'"
+            />
+            {{ memberNameById.get(m.user_id) ?? 'Member' }}
+          </span>
+        </div>
+
         <div class="mb-3 rounded-2xl border border-white/10 bg-zinc-900/70 px-4 py-3 text-center">
           <p v-if="setupMode === 'runoff'" class="text-xs text-zinc-300">
             <strong class="text-white">{{ setupEffectiveCount }}</strong>
@@ -1478,12 +1797,18 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
         <button
           v-else
           type="button"
-          :disabled="setupPreviewCount < 1"
+          :disabled="setupPreviewCount < 1 || startingQuickSpin || quickSpinning"
           class="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 py-3.5 text-sm font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-200 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
           @click="runQuickSpin"
         >
-          <Shuffle class="h-4 w-4" />
-          {{ setupPreviewCount < 1 ? 'No matches in filter' : 'Spin Now' }}
+          <Shuffle class="h-4 w-4" :class="startingQuickSpin || quickSpinning ? 'animate-spin' : ''" />
+          {{
+            startingQuickSpin
+              ? 'Starting…'
+              : setupPreviewCount < 1
+                ? 'No matches in filter'
+                : 'Spin Now'
+          }}
         </button>
       </div>
     </div>
@@ -1497,7 +1822,7 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           :initial="{ opacity: 0, y: -6, scale: 0.94 }"
           :animate="{ opacity: 1, y: 0, scale: 1 }"
           :transition="{ type: 'spring', stiffness: 380, damping: 24 }"
-          class="mb-4 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-widest transition-colors"
+          class="mb-2 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-widest transition-colors"
           :class="
             quickSpinning
               ? 'border-amber-400/25 bg-amber-400/10 text-amber-300'
@@ -1508,6 +1833,22 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
           <Sparkles v-else class="h-3.5 w-3.5 text-amber-300" />
           {{ quickSpinning ? `Spinning ${spinPoolSize} titles…` : "Tonight's Pick" }}
         </motion.p>
+
+        <div
+          v-if="!isPersonal && (quickSpinTriggerName || members.length > 1)"
+          class="mb-3 flex flex-wrap items-center justify-center gap-2 px-4 text-[10px] text-zinc-400"
+        >
+          <span v-if="quickSpinTriggerName">Spun by {{ quickSpinTriggerName }}</span>
+          <div v-if="members.length > 1" class="inline-flex items-center gap-1">
+            <span
+              v-for="m in members"
+              :key="m.user_id"
+              class="h-2 w-2 rounded-full"
+              :title="memberNameById.get(m.user_id) ?? 'Member'"
+              :class="spaceOnlineUserIds.has(m.user_id) ? 'bg-emerald-400' : 'bg-zinc-600'"
+            />
+          </div>
+        </div>
 
         <!-- Horizontal Poster Reel -->
         <div class="relative flex w-full items-center justify-center py-4">
@@ -1691,12 +2032,12 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
             </button>
             <button
               type="button"
-              :disabled="quickSpinning"
+              :disabled="quickSpinning || startingQuickSpin"
               class="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-400/15 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/25 active:scale-[0.98] disabled:opacity-40"
               @click="runQuickSpin"
             >
-              <Shuffle class="h-3.5 w-3.5" :class="quickSpinning ? 'animate-spin' : ''" />
-              Spin again
+              <Shuffle class="h-3.5 w-3.5" :class="quickSpinning || startingQuickSpin ? 'animate-spin' : ''" />
+              {{ startingQuickSpin ? 'Starting…' : 'Spin again' }}
             </button>
           </div>
         </div>
@@ -1918,6 +2259,14 @@ function voteSymbol(vote?: MovieNightVoteValue): string {
 
       <!-- Actions row -->
       <div class="mb-3 flex items-center gap-2">
+        <button
+          v-if="session.status === 'finished'"
+          type="button"
+          class="flex-1 rounded-xl border border-white/10 bg-zinc-900 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10"
+          @click="startNewMovieNight('runoff')"
+        >
+          Start new Movie Night
+        </button>
         <button
           v-if="session.status === 'active' && currentCard"
           type="button"
