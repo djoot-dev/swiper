@@ -49,6 +49,15 @@ const topCardKey = computed(() =>
 )
 
 const topDragProgressMV = useMotionValue(0)
+let stackSyncSuppressed = false
+function isStackSyncSuppressed() {
+  return stackSyncSuppressed
+}
+function resetTopDragProgressSilently() {
+  stackSyncSuppressed = true
+  topDragProgressMV.jump(0)
+  stackSyncSuppressed = false
+}
 const magnetScaleMV = useTransform(topDragProgressMV, [0, 1], [1, 1.16])
 const dragState = ref<{ intent: SwipeAction | null; armed: boolean }>({
   intent: null,
@@ -166,7 +175,7 @@ watch(
 )
 
 watch(topCardKey, () => {
-  topDragProgressMV.set(0)
+  resetTopDragProgressSilently()
   dragState.value = { intent: null, armed: false }
   pendingAction.value = null
   cardDetailsOpen.value = false
@@ -196,7 +205,7 @@ function handleCardSwipe(item: ScoredMediaItem, action: SwipeAction) {
   if (pendingAction.value?.key === key) {
     pendingAction.value = null
   }
-  topDragProgressMV.set(0)
+  resetTopDragProgressSilently()
   dragState.value = { intent: null, armed: false }
   triggerCommitJuice(action)
   emit('swipe', item, action)
@@ -404,6 +413,7 @@ onUnmounted(() => {
             :is-top="idx === visibleCards.length - 1"
             :stack-index="visibleCards.length - 1 - idx"
             :top-drag-progress-mv="topDragProgressMV"
+            :is-stack-sync-suppressed="isStackSyncSuppressed"
             :undo-action="
               undoEntry && undoEntry.key === `${item.media_type}:${item.tmdb_id}`
                 ? undoEntry.action

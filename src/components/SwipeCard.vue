@@ -30,11 +30,13 @@ const props = withDefaults(
     isTop: boolean
     stackIndex: number
     topDragProgressMv?: MotionValue<number>
+    isStackSyncSuppressed?: () => boolean
     programmaticAction?: SwipeAction | null
     undoAction?: SwipeAction | null
   }>(),
   {
     topDragProgressMv: undefined,
+    isStackSyncSuppressed: undefined,
     programmaticAction: null,
     undoAction: null,
   }
@@ -143,7 +145,7 @@ function animateStackTo(idx: number, p: number) {
 }
 
 const unsubProgress = sharedProgressMv.value.on('change', (p) => {
-  if (!props.isTop && !swipeCommitted) {
+  if (!props.isTop && !swipeCommitted && !props.isStackSyncSuppressed?.()) {
     stopActiveAnims()
     applyStackInstant(props.stackIndex, p)
   }
@@ -400,7 +402,7 @@ function cleanupAllListeners() {
     window.clearTimeout(anticipationTimer)
     anticipationTimer = null
   }
-  if (props.isTop) {
+  if (props.isTop && !swipeCommitted) {
     sharedProgressMv.value.set(0)
     emit('dragState', { intent: null, armed: false })
   }
@@ -439,8 +441,8 @@ function commitSwipe(
   hapticSwipe(action)
 
   const dispatchExit = (rx: number, ry: number, rot: number) => {
+    stopActiveAnims()
     setDiscreteDragState(null, false)
-    sharedProgressMv.value.set(0)
     const plan = computeExitPlan(action, rx, ry, releaseVx, releaseVy, rot)
     // Subtract the inner MotionValue release offset so outer :exit animates to
     // the exact intended target coordinate without double-applying the offset.
@@ -707,7 +709,7 @@ onUnmounted(cleanupAllListeners)
         draggable="false"
         class="pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300"
         :class="posterLoaded ? 'opacity-100' : 'opacity-0'"
-        :style="isTop ? { transform: posterTransform } : undefined"
+        :style="isTop ? { transform: posterTransform } : { transform: 'translate3d(0px, 0px, 0) scale(1.06)' }"
         @load="posterLoaded = true"
       />
       <div
